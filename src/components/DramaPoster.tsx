@@ -190,17 +190,28 @@ export function DramaPoster({
   const isHotBadge =
     badgeType === 'original-hot' ||
     badgeType === 'hot' ||
-    (badgeType === 'auto' && !drama.isNew && drama.heatScore >= 8000);
+    (badgeType === 'auto' &&
+      !drama.isNew &&
+      typeof drama.heatScore === 'number' &&
+      drama.heatScore >= 8000);
 
-  const displayRating = drama.rating
-    ? drama.rating.toFixed(1)
-    : undefined;
+  const displayRating =
+    typeof drama.rating === 'number' && drama.rating > 0
+      ? drama.rating.toFixed(1)
+      : undefined;
 
+  const trimmedViews = drama.playCountLabel?.trim();
   const displayViews =
-    drama.playCountLabel ||
-    (drama.heatScore >= 10000
-      ? `${(drama.heatScore / 10000).toFixed(1)}W`
-      : `${drama.heatScore}`);
+    trimmedViews &&
+    trimmedViews !== '热播中' &&
+    trimmedViews !== '0' &&
+    trimmedViews !== '0热度'
+      ? trimmedViews
+      : typeof drama.heatScore === 'number' && drama.heatScore > 0
+        ? drama.heatScore >= 10000
+          ? `${(drama.heatScore / 10000).toFixed(1)}W`
+          : `${drama.heatScore}`
+        : undefined;
 
   return (
     <div
@@ -267,10 +278,14 @@ export function DramaPoster({
 
         {/* Bottom Overlays on Image: Bottom-left Flame Views + Bottom-right Episode status */}
         <div className="absolute inset-x-0 bottom-0 p-2.5 pb-2 flex items-end justify-between gap-1 z-10 pointer-events-none">
-          <div className="flex items-center gap-1 text-[11px] text-slate-200/95 font-medium tabular-nums drop-shadow">
-            <span className="text-amber-400">🔥</span>
-            <span>{displayViews}</span>
-          </div>
+          {displayViews ? (
+            <div className="flex items-center gap-1 text-[11px] text-slate-200/95 font-medium tabular-nums drop-shadow">
+              <span className="text-amber-400">🔥</span>
+              <span>{displayViews}</span>
+            </div>
+          ) : (
+            <span />
+          )}
 
           <div className="text-[11px] text-slate-200/95 font-medium tabular-nums drop-shadow text-right shrink-0">
             <span>

@@ -3,12 +3,16 @@ package com.huangguo.app.plugins;
 import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
@@ -24,6 +28,7 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.media3.database.StandaloneDatabaseProvider;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.datasource.cache.CacheDataSource;
 import androidx.media3.datasource.cache.CacheWriter;
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor;
@@ -72,6 +77,19 @@ public class Media3PlayerPlugin extends Plugin {
     private final Handler mProgressHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService mExecutor = Executors.newFixedThreadPool(2);
     private boolean mIsProgressRunning = false;
+
+    // Audio Focus & Lifecycle state
+    private AudioManager mAudioManager;
+    private AudioFocusRequest mAudioFocusRequest;
+    private boolean mHasAudioFocus = false;
+    private boolean mPausedByAudioFocusLoss = false;
+    private boolean mPausedByLifecycle = false;
+    private boolean mIsDucking = false;
+    private volatile boolean mIsInBackground = false;
+
+    private final AudioManager.OnAudioFocusChangeListener mAudioFocusChangeListener = focusChange -> {
+        mProgressHandler.post(() -> handleAudioFocusChange(focusChange));
+    };
 
     private static synchronized SimpleCache getCache(Context context) {
         if (sDownloadCache == null) {
@@ -246,13 +264,15 @@ public class Media3PlayerPlugin extends Plugin {
             public void onPlayerError(PlaybackException error) {
                 if (slot == mActiveSlot) {
                     Log.e(TAG, "Active Media3 Player Error: " + error.getMessage(), error);
-                    JSObject errObj = new JSObject();
-                    errObj.put("message", error.getMessage());
-                    errObj.put("errorCode", error.errorCode);
+                    mStreamUrls[slot] = null;
+                    JSObject errObj = buildPlayerErrorPayload(error);
                     notifyListeners("playerError", errObj);
                     stopProgressTimer();
                 } else {
                     Log.w(TAG, "Standby pre-render slot " + slot + " encountered error: " + error.getMessage());
+                    mStreamUrls[slot] = null;
+                    mPreparedNextUrl = null;
+                    mIsNextPrepared = false;
                 }
             }
 
@@ -266,6 +286,247 @@ public class Media3PlayerPlugin extends Plugin {
                 }
             }
         };
+    }
+
+    private JSObject buildPlayerErrorPayload(PlaybackException error) {
+        int httpStatus = -1;
+        String httpMessage = null;
+        boolean hasHttpException = false;
+
+        Throwable cause = error;
+        int depth = 0;
+        while (cause != null && depth < 10) {
+            if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
+                HttpDataSource.InvalidResponseCodeException httpErr =
+                    (HttpDataSource.InvalidResponseCodeException) cause;
+                httpStatus = httpErr.responseCode;
+                httpMessage = httpErr.responseMessage;
+                hasHttpException = true;
+                break;
+            }
+            if (cause instanceof HttpDataSource.HttpDataSourceException) {
+                hasHttpException = true;
+            }
+            cause = cause.getCause();
+            depth++;
+        }
+
+        String rawMsg = error.getMessage() != null ? error.getMessage() : "Playback error";
+        String lowerMsg = rawMsg.toLowerCase();
+        boolean isAuthOrExpired =
+            httpStatus == 401 ||
+            httpStatus == 403 ||
+            httpStatus == 410 ||
+            lowerMsg.contains("403") ||
+            lowerMsg.contains("401") ||
+            lowerMsg.contains("forbidden") ||
+            lowerMsg.contains("unauthorized") ||
+            lowerMsg.contains("expired");
+
+        String errorType = "unknown";
+        String hint = "source_error";
+
+        if (isAuthOrExpired) {
+            errorType = "http";
+            hint = "token_expired";
+        } else if (httpStatus > 0 || error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
+            errorType = "http";
+            hint = "http_error";
+        } else if (
+            hasHttpException ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+        ) {
+            errorType = "network";
+            hint = "network_error";
+        } else if (
+            error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
+            error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
+        ) {
+            errorType = "decode";
+            hint = "decode_error";
+        } else if (
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
+        ) {
+            errorType = "source";
+            hint = "source_error";
+        }
+
+        String displayMessage = rawMsg;
+        if (httpStatus > 0) {
+            displayMessage = "HTTP " + httpStatus + (httpMessage != null && !httpMessage.isEmpty() ? " " + httpMessage : "");
+            if (isAuthOrExpired) {
+                displayMessage += " (链接或鉴权可能已过期)";
+            }
+        }
+
+        JSObject errObj = new JSObject();
+        errObj.put("message", displayMessage);
+        errObj.put("errorCode", error.errorCode);
+        errObj.put("errorCodeName", error.getErrorCodeName());
+        if (httpStatus > 0) {
+            errObj.put("httpStatus", httpStatus);
+        }
+        errObj.put("isAuthOrExpired", isAuthOrExpired);
+        errObj.put("errorType", errorType);
+        errObj.put("hint", hint);
+        return errObj;
+    }
+
+    private AudioManager getAudioManager() {
+        if (mAudioManager == null && getContext() != null) {
+            mAudioManager = (AudioManager) getContext().getSystemService(Context.AUDIO_SERVICE);
+        }
+        return mAudioManager;
+    }
+
+    private boolean requestAudioFocus() {
+        if (mIsInBackground) {
+            return false;
+        }
+        AudioManager am = getAudioManager();
+        if (am == null) {
+            return true;
+        }
+        if (mHasAudioFocus) {
+            return true;
+        }
+
+        int result;
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (mAudioFocusRequest == null) {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build();
+                mAudioFocusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(attrs)
+                    .setAcceptsDelayedFocusGain(true)
+                    .setWillPauseWhenDucked(false)
+                    .setOnAudioFocusChangeListener(mAudioFocusChangeListener)
+                    .build();
+            }
+            result = am.requestAudioFocus(mAudioFocusRequest);
+        } else {
+            result = requestLegacyAudioFocus(am);
+        }
+
+        mHasAudioFocus = (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED);
+        return mHasAudioFocus;
+    }
+
+    @SuppressWarnings("deprecation")
+    private int requestLegacyAudioFocus(AudioManager am) {
+        return am.requestAudioFocus(
+            mAudioFocusChangeListener,
+            AudioManager.STREAM_MUSIC,
+            AudioManager.AUDIOFOCUS_GAIN
+        );
+    }
+
+    private void abandonAudioFocus() {
+        AudioManager am = getAudioManager();
+        if (am != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (mAudioFocusRequest != null) {
+                    am.abandonAudioFocusRequest(mAudioFocusRequest);
+                }
+            } else {
+                abandonLegacyAudioFocus(am);
+            }
+        }
+        mHasAudioFocus = false;
+        mIsDucking = false;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void abandonLegacyAudioFocus(AudioManager am) {
+        am.abandonAudioFocus(mAudioFocusChangeListener);
+    }
+
+    private void handleAudioFocusChange(int focusChange) {
+        ExoPlayer activeP = mPlayers[mActiveSlot];
+        switch (focusChange) {
+            case AudioManager.AUDIOFOCUS_LOSS:
+                mHasAudioFocus = false;
+                mPausedByAudioFocusLoss = false;
+                mIsDucking = false;
+                if (activeP != null) {
+                    activeP.setVolume(mCurrentVolume);
+                    if (activeP.isPlaying() || activeP.getPlayWhenReady()) {
+                        activeP.pause();
+                    }
+                }
+                stopProgressTimer();
+                emitLifecycleEvent("audioFocusLoss", false, false, true, false);
+                break;
+
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
+                mHasAudioFocus = false;
+                if (activeP != null && (activeP.isPlaying() || activeP.getPlayWhenReady())) {
+                    mPausedByAudioFocusLoss = true;
+                    activeP.pause();
+                    stopProgressTimer();
+                    emitLifecycleEvent("audioFocusLossTransient", true, false, true, false);
+                }
+                break;
+
+            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
+                mIsDucking = true;
+                if (activeP != null) {
+                    activeP.setVolume(Math.max(0.15f, mCurrentVolume * 0.25f));
+                }
+                break;
+
+            case AudioManager.AUDIOFOCUS_GAIN:
+                mHasAudioFocus = true;
+                if (activeP != null) {
+                    if (mIsDucking) {
+                        activeP.setVolume(mCurrentVolume);
+                        mIsDucking = false;
+                    }
+                    if (mPausedByAudioFocusLoss && !mIsInBackground) {
+                        mPausedByAudioFocusLoss = false;
+                        activeP.setVolume(mCurrentVolume);
+                        activeP.play();
+                        startProgressTimer();
+                        emitLifecycleEvent("audioFocusGain", false, false, false, true);
+                    }
+                }
+                break;
+        }
+    }
+
+    private void emitLifecycleEvent(
+        String state,
+        boolean wasPlaying,
+        boolean pausedByLifecycle,
+        boolean paused,
+        boolean resumed
+    ) {
+        JSObject obj = new JSObject();
+        obj.put("state", state);
+        obj.put("wasPlaying", wasPlaying);
+        obj.put("pausedByLifecycle", pausedByLifecycle);
+        obj.put("paused", paused);
+        obj.put("resumed", resumed);
+        notifyListeners("lifecycle", obj);
+    }
+
+    private String mapPlaybackState(int playbackState) {
+        switch (playbackState) {
+            case Player.STATE_BUFFERING:
+                return "buffering";
+            case Player.STATE_READY:
+                return "ready";
+            case Player.STATE_ENDED:
+                return "ended";
+            case Player.STATE_IDLE:
+            default:
+                return "idle";
+        }
     }
 
     private MediaSource createMediaSource(Context context, String streamUrl, JSObject headers) {
@@ -308,7 +569,7 @@ public class Media3PlayerPlugin extends Plugin {
             return;
         }
 
-        final boolean autoPlay = call.getBoolean("autoPlay", true);
+        final boolean requestedAutoPlay = call.getBoolean("autoPlay", true);
         final double startSeconds = call.getDouble("startSeconds", 0.0);
         final JSObject headers = call.getObject("headers");
         final String resizeMode = call.getString("resizeMode", mCurrentResizeMode);
@@ -323,6 +584,7 @@ public class Media3PlayerPlugin extends Plugin {
                 mPlayerViews[0].setResizeMode(rm);
                 mPlayerViews[1].setResizeMode(rm);
 
+                final boolean autoPlay = requestedAutoPlay && !mIsInBackground;
                 ExoPlayer activeP = mPlayers[mActiveSlot];
 
                 // If already playing this url and initialized, resume cleanly
@@ -331,7 +593,12 @@ public class Media3PlayerPlugin extends Plugin {
                         activeP.seekTo((long) (startSeconds * 1000));
                     }
                     if (autoPlay && !activeP.isPlaying()) {
-                        activeP.play();
+                        mPausedByLifecycle = false;
+                        mPausedByAudioFocusLoss = false;
+                        if (requestAudioFocus()) {
+                            activeP.setVolume(mCurrentVolume);
+                            activeP.play();
+                        }
                     }
                     call.resolve(new JSObject().put("success", true).put("streamUrl", streamUrl));
                     return;
@@ -345,6 +612,10 @@ public class Media3PlayerPlugin extends Plugin {
                 }
 
                 // Regular initialization on active slot
+                boolean shouldStartNow = autoPlay && requestAudioFocus();
+                mPausedByLifecycle = false;
+                mPausedByAudioFocusLoss = false;
+
                 mStreamUrls[mActiveSlot] = streamUrl;
                 MediaSource mediaSource = createMediaSource(context, streamUrl, headers);
                 activeP.setMediaSource(mediaSource);
@@ -354,7 +625,7 @@ public class Media3PlayerPlugin extends Plugin {
                 activeP.setVolume(mCurrentVolume);
                 activeP.setPlaybackParameters(new PlaybackParameters(mCurrentSpeed));
                 activeP.prepare();
-                activeP.setPlayWhenReady(autoPlay);
+                activeP.setPlayWhenReady(shouldStartNow);
 
                 mPlayerViews[mActiveSlot].setVisibility(View.VISIBLE);
                 mPlayerViews[mActiveSlot].bringToFront();
@@ -438,7 +709,7 @@ public class Media3PlayerPlugin extends Plugin {
         });
     }
 
-    private void doSeamlessSwitch(String streamUrl, boolean autoPlay, JSObject headers, PluginCall call) {
+    private void doSeamlessSwitch(String streamUrl, boolean requestedAutoPlay, JSObject headers, PluginCall call) {
         int nextSlot = 1 - mActiveSlot;
         int oldSlot = mActiveSlot;
 
@@ -446,6 +717,10 @@ public class Media3PlayerPlugin extends Plugin {
         PlayerView nextV = mPlayerViews[nextSlot];
         ExoPlayer oldP = mPlayers[oldSlot];
         PlayerView oldV = mPlayerViews[oldSlot];
+
+        final boolean autoPlay = requestedAutoPlay && !mIsInBackground && requestAudioFocus();
+        mPausedByLifecycle = false;
+        mPausedByAudioFocusLoss = false;
 
         boolean isHit = (streamUrl == null || streamUrl.isEmpty() || streamUrl.equals(mPreparedNextUrl));
 
@@ -525,10 +800,29 @@ public class Media3PlayerPlugin extends Plugin {
         call.resolve();
     }
 
+    private Vibrator getVibrator(Context context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            VibratorManager vm = (VibratorManager) context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+            return vm != null ? vm.getDefaultVibrator() : null;
+        }
+        return getLegacyVibrator(context);
+    }
+
+    @SuppressWarnings("deprecation")
+    private Vibrator getLegacyVibrator(Context context) {
+        return (Vibrator) context.getSystemService(Context.VIBRATOR_SERVICE);
+    }
+
+    @SuppressWarnings("deprecation")
+    private void vibrateLegacy(Vibrator vibrator) {
+        vibrator.vibrate(20);
+    }
+
     private void triggerHaptic(String type) {
         try {
-            if (getActivity() == null) return;
-            Vibrator vibrator = (Vibrator) getContext().getSystemService(Context.VIBRATOR_SERVICE);
+            Context context = getContext();
+            if (getActivity() == null || context == null) return;
+            Vibrator vibrator = getVibrator(context);
             if (vibrator != null && vibrator.hasVibrator()) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     int effectId = VibrationEffect.EFFECT_CLICK;
@@ -543,7 +837,7 @@ public class Media3PlayerPlugin extends Plugin {
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     vibrator.vibrate(VibrationEffect.createOneShot(20, VibrationEffect.DEFAULT_AMPLITUDE));
                 } else {
-                    vibrator.vibrate(20);
+                    vibrateLegacy(vibrator);
                 }
             }
         } catch (Exception e) {
@@ -555,19 +849,38 @@ public class Media3PlayerPlugin extends Plugin {
     public void play(PluginCall call) {
         getActivity().runOnUiThread(() -> {
             ExoPlayer activeP = mPlayers[mActiveSlot];
-            if (activeP != null) {
-                activeP.play();
-                startProgressTimer();
-                call.resolve();
-            } else {
+            if (activeP == null) {
                 call.reject("Player not initialized");
+                return;
             }
+            if (mIsInBackground) {
+                JSObject playObj = new JSObject();
+                playObj.put("isPlaying", false);
+                notifyListeners("isPlayingChanged", playObj);
+                call.resolve();
+                return;
+            }
+            mPausedByLifecycle = false;
+            mPausedByAudioFocusLoss = false;
+            if (!requestAudioFocus()) {
+                JSObject playObj = new JSObject();
+                playObj.put("isPlaying", false);
+                notifyListeners("isPlayingChanged", playObj);
+                call.resolve();
+                return;
+            }
+            activeP.setVolume(mCurrentVolume);
+            activeP.play();
+            startProgressTimer();
+            call.resolve();
         });
     }
 
     @PluginMethod
     public void pause(PluginCall call) {
         getActivity().runOnUiThread(() -> {
+            mPausedByLifecycle = false;
+            mPausedByAudioFocusLoss = false;
             ExoPlayer activeP = mPlayers[mActiveSlot];
             if (activeP != null) {
                 activeP.pause();
@@ -747,6 +1060,9 @@ public class Media3PlayerPlugin extends Plugin {
     public void destroy(PluginCall call) {
         getActivity().runOnUiThread(() -> {
             stopProgressTimer();
+            abandonAudioFocus();
+            mPausedByLifecycle = false;
+            mPausedByAudioFocusLoss = false;
             if (getActivity() != null) {
                 getActivity().setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
             }
@@ -775,10 +1091,74 @@ public class Media3PlayerPlugin extends Plugin {
         });
     }
 
+    private void pauseForLifecycle(final String lifecycleState) {
+        mProgressHandler.post(() -> {
+            ExoPlayer activeP = mPlayers[mActiveSlot];
+            boolean wasPlaying = activeP != null && (activeP.isPlaying() || activeP.getPlayWhenReady());
+            if (wasPlaying) {
+                mPausedByLifecycle = true;
+            }
+            mPausedByAudioFocusLoss = false;
+            for (int i = 0; i < 2; i++) {
+                if (mPlayers[i] != null) {
+                    mPlayers[i].pause();
+                }
+            }
+            stopProgressTimer();
+
+            if (wasPlaying) {
+                JSObject playObj = new JSObject();
+                playObj.put("isPlaying", false);
+                notifyListeners("isPlayingChanged", playObj);
+
+                if (activeP != null) {
+                    JSObject stateObj = new JSObject();
+                    stateObj.put("state", mapPlaybackState(activeP.getPlaybackState()));
+                    stateObj.put("slot", mActiveSlot);
+                    stateObj.put("reason", lifecycleState);
+                    notifyListeners("playbackStateChanged", stateObj);
+                }
+            }
+            emitLifecycleEvent(lifecycleState, wasPlaying, mPausedByLifecycle, wasPlaying, false);
+        });
+    }
+
+    @Override
+    protected void handleOnPause() {
+        super.handleOnPause();
+        mIsInBackground = true;
+        pauseForLifecycle("paused");
+    }
+
+    @Override
+    protected void handleOnStop() {
+        super.handleOnStop();
+        mIsInBackground = true;
+        pauseForLifecycle("stopped");
+        abandonAudioFocus();
+    }
+
+    @Override
+    protected void handleOnResume() {
+        super.handleOnResume();
+        mIsInBackground = false;
+        mProgressHandler.post(() -> {
+            boolean pausedByLifecycle = mPausedByLifecycle;
+            ExoPlayer activeP = mPlayers[mActiveSlot];
+            if (activeP != null && !activeP.isPlaying()) {
+                JSObject playObj = new JSObject();
+                playObj.put("isPlaying", false);
+                notifyListeners("isPlayingChanged", playObj);
+            }
+            emitLifecycleEvent("resumed", false, pausedByLifecycle, false, false);
+        });
+    }
+
     @Override
     protected void handleOnDestroy() {
         super.handleOnDestroy();
         stopProgressTimer();
+        abandonAudioFocus();
         if (getActivity() != null) {
             getActivity().setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         }

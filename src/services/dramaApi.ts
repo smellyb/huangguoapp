@@ -13,14 +13,37 @@ import type {
 import { POPULAR_TAGS } from '../types/drama';
 import { DEMO_DRAMAS, DEMO_TOPICS } from '../data/demoCatalog';
 import OFFICIAL_TAGS_FALLBACK from '../data/officialTags.json';
+import {
+  ApiAdapterError,
+  getCachedValue,
+  invalidateCache,
+  requestJson,
+  requestText,
+  setCachedValue,
+  unwrapArray,
+} from './apiAdapter';
 import { resolveEncryptedPlayback } from './edgeApiCrypto';
 
-const REQUEST_TIMEOUT_MS = 18000;
 export const DEFAULT_IMAGE_CDN = 'https://pic.qnlycc.cn';
+
+const CATALOG_TTL_MS = 2 * 60 * 1000;
+const DETAIL_TTL_MS = 60 * 1000;
+const TAGS_TTL_MS = 10 * 60 * 1000;
+const PLAYBACK_TTL_MS = 90 * 1000;
+const VERSION_TTL_MS = 10 * 60 * 1000;
+const DEFAULT_GITHUB_REPO = 'smellyb/huangguoapp';
+
+const topicIdToSlugCache = new Map<string, string>();
+
+function getWindowOrigin(): string {
+  return typeof window !== 'undefined' && window.location?.origin
+    ? window.location.origin
+    : 'https://huangguoai.com';
+}
 
 export function isValidHttpUrl(rawUrl: string): boolean {
   try {
-    const parsed = new URL(rawUrl.trim(), window.location.origin);
+    const parsed = new URL(rawUrl.trim(), getWindowOrigin());
     return parsed.protocol === 'http:' || parsed.protocol === 'https:' || rawUrl.startsWith('/');
   } catch {
     return false;
@@ -33,9 +56,11 @@ export function normalizeBaseUrl(rawUrl: string): string {
 
   const isNative =
     typeof window !== 'undefined' &&
-    Boolean((window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.());
+    Boolean(
+      (window as unknown as { Capacitor?: { isNativePlatform?: () => boolean } }).Capacitor?.isNativePlatform?.()
+    );
 
-  if (!isNative && trimmed.includes('huangguoai.com')) {
+  if (!isNative && trimmed.includes('huangguoai.com') && typeof window !== 'undefined') {
     return `${window.location.origin}/api-hg`;
   }
 
@@ -53,7 +78,6 @@ export function normalizeImageUrl(rawUrl?: string): string {
     return `https:${trimmed}`;
   }
   if (trimmed.startsWith('http://')) {
-    // Automatically upgrade pic.qnlycc.cn HTTP to HTTPS to prevent mixed content blocking in HTTPS/mobile WebViews
     if (trimmed.includes('pic.qnlycc.cn')) {
       return trimmed.replace(/^http:\/\//, 'https://');
     }
@@ -70,8 +94,7 @@ export function normalizeImageUrl(rawUrl?: string): string {
 
 /**
  * Strips auth signatures (auth_key, sign, token, etc.) from CDN image URLs.
- * If a signature expires (e.g. auth_key timestamp elapsed), pic.qnlycc.cn may reject with 403.
- * Stripping the expired signature allows recovering the original static asset.
+ * If a signature expires, stripping the expired signature allows recovering the asset.
  */
 export function cleanCoverUrl(rawUrl?: string): string {
   if (!rawUrl || typeof rawUrl !== 'string') return '';
@@ -97,16 +120,10 @@ export function cleanCoverUrl(rawUrl?: string): string {
   }
 }
 
-/**
- * Returns a reliable bundled fallback poster from DEMO_DRAMAS by index or hash.
- */
 export function getFallbackPoster(_indexOrId?: number | string): string {
   return COVER_PLACEHOLDER_DATA_URL;
 }
 
-/**
- * Pure SVG data URI fallback placeholder for offline / broken covers.
- */
 export const COVER_PLACEHOLDER_DATA_URL =
   'data:image/svg+xml;charset=utf-8,' +
   encodeURIComponent(
@@ -131,50 +148,9 @@ export const COVER_PLACEHOLDER_DATA_URL =
     </svg>`
   );
 
-async function fetchJsonWithTimeout<T>(url: string): Promise<T> {
-  const controller = new AbortController();
-  const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-
-  try {
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-      signal: controller.signal,
-    });
-
-    if (!response.ok) {
-      throw new Error(`服务端返回 HTTP ${response.status}`);
-    }
-
-    return (await response.json()) as T;
-  } catch (err) {
-    if (err instanceof DOMException && err.name === 'AbortError') {
-      throw new Error('请求超时（超过 10 秒），请检查网络代理（如 127.0.0.1:7897）或 CORS 设置');
-    }
-    throw err instanceof Error ? err : new Error('网络请求失败');
-  } finally {
-    window.clearTimeout(timer);
-  }
-}
-
-function unwrapArray<T>(payload: unknown): T[] {
-  if (Array.isArray(payload)) return payload as T[];
-  if (payload && typeof payload === 'object') {
-    const record = payload as Record<string, unknown>;
-    if (Array.isArray(record.data)) return record.data as T[];
-    if (record.data && typeof record.data === 'object') {
-      const dataRecord = record.data as Record<string, unknown>;
-      if (Array.isArray(dataRecord.items)) return dataRecord.items as T[];
-      if (Array.isArray(dataRecord.list)) return dataRecord.list as T[];
-    }
-    if (Array.isArray(record.items)) return record.items as T[];
-    if (Array.isArray(record.list)) return record.list as T[];
-  }
-  return [];
-}
-
 export interface HuangguoVideoItem {
-  id: number | string;
+  id?: number | string;
+  video_id?: number | string;
   title: string;
   desc?: string;
   description?: string;
@@ -188,6 +164,7 @@ export interface HuangguoVideoItem {
   badge?: string;
   is_hot?: number;
   is_original?: number;
+  new_at?: number;
   episode_count?: number;
   total_episodes?: number;
   is_finished?: boolean;
@@ -209,6 +186,15 @@ export interface HuangguoVideoItem {
     collect?: number;
     comment?: number;
   };
+  counts?: {
+    hot?: number;
+    like?: number;
+    collect?: number;
+    comment?: number;
+  };
+  rank?: number;
+  metric_label?: string;
+  metric_value?: number;
   like_count?: number;
   collect_count?: number;
   comment_count?: number;
@@ -221,6 +207,19 @@ export interface HuangguoTopicItem {
   cover?: string;
   intro?: string;
   video_count?: number;
+}
+
+function formatHeatLabel(heat?: number): string | undefined {
+  if (typeof heat !== 'number' || !Number.isFinite(heat) || heat <= 0) {
+    return undefined;
+  }
+  if (heat >= 10000000) {
+    return `${(heat / 10000000).toFixed(1)}千万热度`;
+  }
+  if (heat >= 10000) {
+    return `${(heat / 10000).toFixed(1)}万热度`;
+  }
+  return `${Math.round(heat)}热度`;
 }
 
 function deriveCategory(item: HuangguoVideoItem): DramaCategory {
@@ -253,20 +252,18 @@ function deriveCategory(item: HuangguoVideoItem): DramaCategory {
   ) {
     return '漫剧';
   }
-  if (item.is_original === 1) {
+  if (item.is_original === 1 || item.badge === '黄果原创') {
     return '黄果原创';
   }
   return '短剧';
 }
 
 function deriveGenres(item: HuangguoVideoItem): DramaGenre[] {
-  // 1. If remote API provided tags array, preserve all clean tags without truncation!
   if (Array.isArray(item.tags) && item.tags.length > 0) {
     const raw = item.tags.map((t) => String(t).trim()).filter(Boolean);
     if (raw.length > 0) return raw;
   }
 
-  // 2. Fallback: extract matching tags from title or description
   const combined = `${item.title || ''} ${item.desc || ''} ${item.description || ''}`;
   const detected: DramaGenre[] = [];
   for (const t of POPULAR_TAGS) {
@@ -285,8 +282,31 @@ function deriveGenres(item: HuangguoVideoItem): DramaGenre[] {
   return ['都市'];
 }
 
+function transformTopicItem(t: HuangguoTopicItem, index: number): Topic {
+  const numericId = t.id !== undefined && t.id !== null ? String(t.id) : '';
+  const slug = typeof t.slug === 'string' && t.slug.trim() ? t.slug.trim() : undefined;
+  const stableId = slug || numericId || `topic-${index + 1}`;
+  if (numericId && slug) {
+    topicIdToSlugCache.set(numericId, slug);
+  }
+  const intro = (t.intro || '').trim();
+  const subtitle = intro.length > 60 ? `${intro.slice(0, 60)}...` : intro;
+  const videoCount = typeof t.video_count === 'number' && t.video_count >= 0 ? t.video_count : undefined;
+
+  return {
+    id: stableId,
+    slug,
+    title: t.title,
+    subtitle,
+    coverUrl: normalizeImageUrl(t.cover),
+    dramaIds: [],
+    videoCount,
+    accentNote: videoCount !== undefined ? `共 ${videoCount} 部短剧` : '精选专题',
+  };
+}
+
 /**
- * 动态拉取 huangguoai.com 官方全维度 9 大类标签（短剧题材、短剧架空、短剧男频、短剧女频、短剧伦理、成人场景等）
+ * 动态拉取 huangguoai.com 官方全维度 9 大类标签
  */
 const TAG_NAME_TO_SLUG: Record<string, string> = {};
 const TAG_SLUG_TO_NAME: Record<string, string> = {};
@@ -314,38 +334,59 @@ export function getTagNameBySlug(slug: string): string {
 
 export async function fetchDramasByTag(
   baseUrl: string,
-  tag: string
+  tag: string,
+  page = 1,
+  size = 36
 ): Promise<TagCatalogResult | null> {
-  const activeBase = normalizeBaseUrl(baseUrl || '');
+  const activeBase = normalizeBaseUrl(baseUrl || 'https://huangguoai.com');
   if (!activeBase) return null;
 
   const slug = getTagSlug(tag);
-  const tagName = getTagNameBySlug(slug) || tag;
-  const targetUrl = `${activeBase}/tag/${encodeURIComponent(slug)}/`;
+  const tagName = TAG_SLUG_TO_NAME[tag.trim().toLowerCase()] || tag.trim();
 
+  // 1. Prefer structured JSON endpoint: GET /api/videos/tag/:tagName
   try {
-    const res = await fetch(targetUrl, {
-      method: 'GET',
-      headers: {
-        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-      },
-    });
+    const jsonUrl = `${activeBase}/api/videos/tag/${encodeURIComponent(tagName)}?page=${page}&size=${size}`;
+    const res = await requestJson<{
+      data?: {
+        items?: HuangguoVideoItem[];
+        pagination?: { total?: number; page?: number; pages?: number };
+      };
+    }>(jsonUrl, { ttlMs: CATALOG_TTL_MS, validateEnvelope: true });
 
-    if (!res.ok) {
-      return null;
+    const items = res?.data?.items || [];
+    if (items.length > 0) {
+      const dramas = items.map((item, idx) => transformHuangguoItemToDrama(item, (page - 1) * size + idx));
+      return {
+        tagName,
+        tagSlug: slug,
+        totalCount: res?.data?.pagination?.total ?? dramas.length,
+        dramas,
+      };
     }
+  } catch (err) {
+    console.warn(`[dramaApi] JSON tag query failed for "${tagName}", trying HTML fallback:`, err);
+  }
 
-    const html = await res.text();
+  // 2. Isolated HTML fallback: GET /tag/:slug/
+  return fetchDramasByTagHtmlFallback(activeBase, tagName, slug);
+}
 
-    // Parse total count
+async function fetchDramasByTagHtmlFallback(
+  activeBase: string,
+  tagName: string,
+  slug: string
+): Promise<TagCatalogResult | null> {
+  const targetUrl = `${activeBase}/tag/${encodeURIComponent(slug)}/`;
+  try {
+    const html = await requestText(targetUrl, { ttlMs: CATALOG_TTL_MS });
+
     const countMatch = html.match(/全部[^·]+·\s*共\s*(\d+)\s*部/);
     const totalCount = countMatch ? parseInt(countMatch[1], 10) : undefined;
 
-    // Parse intro text
     const introMatch = html.match(/class="hg-channel-page__intro">([^<]+)<\/p>/);
     const intro = introMatch ? introMatch[1].trim() : undefined;
 
-    // Parse card elements
     const cardRegex =
       /<div class="hg-drama-card"[^>]*data-track-item-id="([^"]+)"[^>]*data-track-item-name="([^"]+)"[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/g;
     let match: RegExpExecArray | null;
@@ -358,11 +399,11 @@ export async function fetchDramasByTag(
       const title = match[2];
 
       const coverMatch = cardHtml.match(/data-src="([^"]+)"/) || cardHtml.match(/src="([^"]+)"/);
-      const rawCover = coverMatch ? coverMatch[1] : '';
-      const posterUrl = normalizeImageUrl(rawCover);
+      const posterUrl = normalizeImageUrl(coverMatch ? coverMatch[1] : '');
 
       const scoreMatch = cardHtml.match(/class="hg-drama-card__score">([^<]+)<\/span>/);
-      const score = scoreMatch ? parseFloat(scoreMatch[1].replace('分', '')) || 9.5 : 9.5;
+      const parsedScore = scoreMatch ? parseFloat(scoreMatch[1].replace('分', '')) : NaN;
+      const rating = Number.isFinite(parsedScore) && parsedScore > 0 ? parsedScore : undefined;
 
       const epMatch = cardHtml.match(/class="hg-drama-card__episode">([^<]+)<\/span>/);
       const epText = epMatch ? epMatch[1] : '';
@@ -386,22 +427,20 @@ export async function fetchDramasByTag(
         id,
         title,
         tagline: tags.slice(0, 3).join(' · '),
-        category: tags.includes('漫剧') ? '漫剧' : '短剧',
+        category: tags.includes('漫剧') ? '漫剧' : isOriginal ? '黄果原创' : '短剧',
         genres: tags,
         posterUrl,
         heroUrl: posterUrl,
         status: epText.includes('全') || epText.includes('完结') ? '已完结' : '连载中',
         totalEpisodes,
         updatedEpisodes: totalEpisodes,
-        heatScore: 10000 - idx * 150,
-        playCountLabel: `${(8.5 - idx * 0.1).toFixed(1)}万热度`,
-        likesBase: 2500 - idx * 50,
-        rating: score,
+        likesBase: 0,
+        rating,
         releaseYear: '2026',
         studio: isOriginal ? '黄果原创' : '黄果短剧',
         synopsis: intro || `精选${tagName}题材短剧。`,
         topicIds: [],
-        isFeatured: isOriginal || idx < 3,
+        isFeatured: isOriginal,
         isNew,
         episodes: Array.from({ length: totalEpisodes }, (_, i) => ({
           number: i + 1,
@@ -409,7 +448,7 @@ export async function fetchDramasByTag(
           hook: '',
           durationSeconds: 90,
           subtitles: [],
-          posterUrl,
+          posterUrl: posterUrl || undefined,
         })),
       });
 
@@ -426,7 +465,7 @@ export async function fetchDramasByTag(
       };
     }
   } catch (err) {
-    console.warn(`[dramaApi] fetchDramasByTag failed for "${tag}":`, err);
+    console.warn(`[dramaApi] fetchDramasByTag HTML fallback failed for "${tagName}":`, err);
   }
 
   return null;
@@ -438,7 +477,7 @@ export async function fetchOfficialTags(baseUrl?: string): Promise<OfficialTagCa
     return OFFICIAL_TAGS_FALLBACK as OfficialTagCategory[];
   }
   try {
-    const res = await fetchJsonWithTimeout<{
+    const res = await requestJson<{
       data?: {
         categories?: Array<{
           id: number;
@@ -453,7 +492,7 @@ export async function fetchOfficialTags(baseUrl?: string): Promise<OfficialTagCa
           }>;
         }>;
       };
-    }>(`${activeBase}/api/tags/`);
+    }>(`${activeBase}/api/tags/`, { ttlMs: TAGS_TTL_MS });
 
     const categories = res?.data?.categories;
     if (Array.isArray(categories) && categories.length > 0) {
@@ -478,7 +517,9 @@ export async function fetchOfficialTags(baseUrl?: string): Promise<OfficialTagCa
   return OFFICIAL_TAGS_FALLBACK as OfficialTagCategory[];
 }
 
-export function transformHuangguoItemToDrama(item: HuangguoVideoItem, index: number): Drama {
+export function transformHuangguoItemToDrama(item: HuangguoVideoItem, _index = 0): Drama {
+  const rawId = item.id ?? item.video_id ?? '';
+  const id = String(rawId);
   const posterUrl = normalizeImageUrl(item.cover) || '';
   const totalEpisodes =
     (typeof item.total_episodes === 'number' && item.total_episodes > 0 ? item.total_episodes : 0) ||
@@ -495,7 +536,7 @@ export function transformHuangguoItemToDrama(item: HuangguoVideoItem, index: num
           hook: '',
           durationSeconds: Number(ep.duration) || durationSec,
           subtitles: [],
-          posterUrl,
+          posterUrl: posterUrl || undefined,
         }))
       : Array.from({ length: totalEpisodes }, (_, idx) => ({
           number: idx + 1,
@@ -503,41 +544,71 @@ export function transformHuangguoItemToDrama(item: HuangguoVideoItem, index: num
           hook: '',
           durationSeconds: durationSec,
           subtitles: [],
-          posterUrl,
+          posterUrl: posterUrl || undefined,
         }));
 
-  const heat = item.hot ?? item.metrics?.play ?? (8500 - index * 100);
-  const playCountLabel =
-    heat >= 10000000
-      ? `${(heat / 10000000).toFixed(1)}千万热度`
-      : heat >= 10000
-        ? `${(heat / 10000).toFixed(1)}万热度`
-        : `${heat}热度`;
+  const rawHeat =
+    typeof item.hot === 'number'
+      ? item.hot
+      : typeof item.metrics?.play === 'number'
+        ? item.metrics.play
+        : typeof item.counts?.hot === 'number'
+          ? item.counts.hot
+          : typeof item.metric_value === 'number'
+            ? item.metric_value
+            : undefined;
+  const heatScore = typeof rawHeat === 'number' && Number.isFinite(rawHeat) && rawHeat >= 0 ? rawHeat : undefined;
+  const playCountLabel = formatHeatLabel(heatScore);
 
-  const synopsis = item.desc || item.description || '黄果短剧优质精选内容。';
-  const tagline = (item.tags && item.tags.length > 0) ? item.tags.slice(0, 3).join(' · ') : 'AI高能微短剧';
+  const rating =
+    typeof item.score === 'number' && Number.isFinite(item.score) && item.score > 0
+      ? item.score
+      : undefined;
+
+  const likesBase =
+    typeof item.like_count === 'number'
+      ? item.like_count
+      : typeof item.metrics?.like === 'number'
+        ? item.metrics.like
+        : typeof item.counts?.like === 'number'
+          ? item.counts.like
+          : 0;
+
+  const synopsis = item.desc || item.description || '';
+  const genres = deriveGenres(item);
+  const tagline =
+    Array.isArray(item.tags) && item.tags.length > 0
+      ? item.tags.slice(0, 3).join(' · ')
+      : genres.slice(0, 3).join(' · ');
 
   return {
-    id: String(item.id),
-    title: item.title || `短剧 ${item.id}`,
+    id,
+    title: item.title || `短剧 ${id}`,
     tagline,
     category: deriveCategory(item),
-    genres: deriveGenres(item),
+    genres,
     posterUrl,
     heroUrl: posterUrl,
     status: item.is_finished ? '已完结' : '连载中',
     totalEpisodes,
-    updatedEpisodes: item.episode_count || totalEpisodes,
-    heatScore: heat,
+    updatedEpisodes:
+      typeof item.episode_count === 'number' && item.episode_count > 0
+        ? item.episode_count
+        : totalEpisodes,
+    heatScore,
     playCountLabel,
-    likesBase: item.like_count ?? item.metrics?.like ?? 1500,
-    rating: item.score || 9.5,
+    likesBase,
+    rating,
+    metricLabel: item.metric_label,
+    metricValue: typeof item.metric_value === 'number' ? item.metric_value : undefined,
+    rank: typeof item.rank === 'number' ? item.rank : undefined,
     releaseYear: item.play_at?.slice(0, 4) || item.created_at?.slice(0, 4) || '2026',
     studio: item.author?.name || (item.is_original ? '黄果原创' : '黄果短剧'),
     synopsis,
     topicIds: [],
-    isFeatured: Boolean(item.is_hot || index === 0),
-    isNew: Boolean(index < 6),
+    isFeatured: Boolean(item.is_hot === 1),
+    isNew: Boolean(item.new_at && item.new_at > 0),
+    detailLoaded: Array.isArray(item.episodes) && item.episodes.length > 0,
     episodes,
   };
 }
@@ -550,27 +621,47 @@ export interface EpisodePlaybackInfo {
   timestamp?: number;
 }
 
+export interface FetchEpisodePlaybackOptions {
+  forceRefresh?: boolean;
+}
+
 export async function fetchEpisodePlayback(
   baseUrl: string,
   dramaId: string,
-  episodeNumber: number
+  episodeNumber: number,
+  options?: FetchEpisodePlaybackOptions
 ): Promise<EpisodePlaybackInfo | undefined> {
   const base = normalizeBaseUrl(baseUrl);
+  const cacheKey = `playback::${base}::${dramaId}::${episodeNumber}`;
+
+  if (options?.forceRefresh) {
+    invalidateCache(cacheKey);
+  } else {
+    const cached = getCachedValue<EpisodePlaybackInfo>(cacheKey);
+    if (cached?.streamUrl) {
+      return cached;
+    }
+  }
 
   // 1. 优先尝试官方边缘加密通信协议 (dx150-edge-v1 ECDH P-256 + HKDF + AES-GCM)
   try {
     const encryptedResult = await resolveEncryptedPlayback(base, dramaId, episodeNumber);
-    if (encryptedResult?.streamUrl) {
-      return {
-        streamUrl: encryptedResult.streamUrl,
-        hevcUrl: encryptedResult.hevcUrl,
-        previewUrl: encryptedResult.previewUrl,
+    if (encryptedResult?.streamUrl && encryptedResult.streamUrl.trim().length > 0) {
+      const info: EpisodePlaybackInfo = {
+        streamUrl: encryptedResult.streamUrl.trim(),
+        hevcUrl: encryptedResult.hevcUrl?.trim() || undefined,
+        previewUrl: encryptedResult.previewUrl?.trim() || undefined,
         cdn: encryptedResult.cdn,
         timestamp: encryptedResult.timestamp,
       };
+      setCachedValue(cacheKey, info, PLAYBACK_TTL_MS);
+      return info;
     }
   } catch (err) {
-    console.warn(`[dramaApi] Encrypted edge playback resolution failed for drama ${dramaId} ep ${episodeNumber}:`, err);
+    console.warn(
+      `[dramaApi] Encrypted edge playback resolution failed for drama ${dramaId} ep ${episodeNumber}:`,
+      err
+    );
   }
 
   // 2. 备用平坦/直接线路尝试 (针对未启用边缘加密的镜像或反向代理)
@@ -578,98 +669,75 @@ export async function fetchEpisodePlayback(
   const fallbackEndpoint = `${base}/api/videos/${encodeURIComponent(dramaId)}/playback`;
   const playGetEndpoint = `${base}/api/videos/${encodeURIComponent(dramaId)}/play?ep=${episodeNumber}`;
 
+  type DirectPlaybackPayload = {
+    data?: {
+      streams?: {
+        main?: string;
+        hevc?: string;
+        preview?: string;
+      };
+      cdn?: CdnAuthConfig;
+      timestamp?: number;
+    };
+  };
+
+  for (const postUrl of [endpoint, fallbackEndpoint]) {
+    try {
+      const payload = await requestJson<DirectPlaybackPayload>(postUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        timeoutMs: 10000,
+        forceRefresh: true,
+      });
+      const stream =
+        payload?.data?.streams?.main ||
+        payload?.data?.streams?.preview ||
+        payload?.data?.streams?.hevc;
+      if (stream && typeof stream === 'string' && stream.trim().length > 0) {
+        const info: EpisodePlaybackInfo = {
+          streamUrl: stream.trim(),
+          hevcUrl: payload.data?.streams?.hevc?.trim() || undefined,
+          previewUrl: payload.data?.streams?.preview?.trim() || undefined,
+          cdn: payload.data?.cdn,
+          timestamp: payload.data?.timestamp,
+        };
+        setCachedValue(cacheKey, info, PLAYBACK_TTL_MS);
+        return info;
+      }
+    } catch {
+      // try next fallback endpoint
+    }
+  }
+
+  // 3. 尝试公开 GET /api/videos/:id/play?ep=:ep
   try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-    });
-
-    if (res.ok) {
-      const payload = (await res.json()) as {
-        data?: {
-          streams?: {
-            main?: string;
-            hevc?: string;
-            preview?: string;
-          };
-          cdn?: CdnAuthConfig;
-          timestamp?: number;
-        };
+    const playPayload = await requestJson<{
+      status?: number;
+      data?: {
+        video_url?: string;
+        video_url_hevc?: string;
       };
-      const stream = payload?.data?.streams?.main || payload?.data?.streams?.preview || payload?.data?.streams?.hevc;
-      if (stream && typeof stream === 'string' && stream.trim().length > 0) {
-        return {
-          streamUrl: stream.trim(),
-          hevcUrl: payload.data?.streams?.hevc,
-          previewUrl: payload.data?.streams?.preview,
-          cdn: payload.data?.cdn,
-          timestamp: payload.data?.timestamp,
-        };
-      }
-    }
+    }>(playGetEndpoint, { timeoutMs: 10000, forceRefresh: true });
 
-    const fallbackRes = await fetch(fallbackEndpoint, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-    });
-    if (fallbackRes.ok) {
-      const payload = (await fallbackRes.json()) as {
-        data?: {
-          streams?: {
-            main?: string;
-            hevc?: string;
-            preview?: string;
-          };
-          cdn?: CdnAuthConfig;
-          timestamp?: number;
-        };
+    const rawUrl = playPayload?.data?.video_url;
+    if (
+      playPayload?.status === 1 &&
+      typeof rawUrl === 'string' &&
+      rawUrl.trim().length > 0 &&
+      (rawUrl.startsWith('http://') || rawUrl.startsWith('https://'))
+    ) {
+      const info: EpisodePlaybackInfo = {
+        streamUrl: rawUrl.trim(),
+        hevcUrl: playPayload.data?.video_url_hevc?.trim() || undefined,
       };
-      const stream = payload?.data?.streams?.main || payload?.data?.streams?.preview || payload?.data?.streams?.hevc;
-      if (stream && typeof stream === 'string' && stream.trim().length > 0) {
-        return {
-          streamUrl: stream.trim(),
-          hevcUrl: payload.data?.streams?.hevc,
-          previewUrl: payload.data?.streams?.preview,
-          cdn: payload.data?.cdn,
-          timestamp: payload.data?.timestamp,
-        };
-      }
-    }
-
-    // 3. 尝试公开 GET /api/videos/:id/play?ep=:ep (严格校验非空且必须为有效 http/https 协议地址，避免返回空串导致重试无限缓冲)
-    const playRes = await fetch(playGetEndpoint, {
-      method: 'GET',
-      headers: { Accept: 'application/json' },
-    });
-    if (playRes.ok) {
-      const playPayload = (await playRes.json()) as {
-        status?: number;
-        data?: {
-          video_url?: string;
-          video_url_hevc?: string;
-        };
-      };
-      const rawUrl = playPayload?.data?.video_url;
-      if (
-        playPayload?.status === 1 &&
-        typeof rawUrl === 'string' &&
-        rawUrl.trim().length > 0 &&
-        (rawUrl.startsWith('http://') || rawUrl.startsWith('https://'))
-      ) {
-        return {
-          streamUrl: rawUrl.trim(),
-          hevcUrl: playPayload.data?.video_url_hevc,
-        };
-      }
+      setCachedValue(cacheKey, info, PLAYBACK_TTL_MS);
+      return info;
     }
   } catch (err) {
-    console.warn(`[dramaApi] Failed direct playback resolution for drama ${dramaId} ep ${episodeNumber}:`, err);
+    console.warn(
+      `[dramaApi] Failed direct playback resolution for drama ${dramaId} ep ${episodeNumber}:`,
+      err
+    );
   }
 
   return undefined;
@@ -678,48 +746,66 @@ export async function fetchEpisodePlayback(
 export async function fetchEpisodeStreamUrl(
   baseUrl: string,
   dramaId: string,
-  episodeNumber: number
+  episodeNumber: number,
+  options?: FetchEpisodePlaybackOptions
 ): Promise<string | undefined> {
-  const info = await fetchEpisodePlayback(baseUrl, dramaId, episodeNumber);
+  const info = await fetchEpisodePlayback(baseUrl, dramaId, episodeNumber, options);
   return info?.streamUrl;
+}
+
+export interface DramaDetailResult {
+  episodes: Episode[];
+  synopsis?: string;
+  totalEpisodes?: number;
+  posterUrl?: string;
+  title?: string;
+  category?: DramaCategory;
+  genres?: DramaGenre[];
+  status?: '连载中' | '已完结';
+  rating?: number;
+  heatScore?: number;
+  playCountLabel?: string;
+  drama?: Drama;
 }
 
 export async function fetchDramaDetail(
   baseUrl: string,
   dramaId: string
-): Promise<{ episodes: Episode[]; synopsis?: string; totalEpisodes?: number; posterUrl?: string } | undefined> {
-  const base = normalizeBaseUrl(baseUrl);
+): Promise<DramaDetailResult | undefined> {
+  const base = normalizeBaseUrl(baseUrl || 'https://huangguoai.com');
   const url = `${base}/api/videos/${encodeURIComponent(dramaId)}`;
   try {
-    const data = await fetchJsonWithTimeout<{
-      data?: {
-        cover?: string;
-        description?: string;
-        episode_count?: number;
-        episodes?: Array<{
-          ep_num: number;
-          title: string;
-          duration: number;
-          status?: number;
-        }>;
+    const res = await requestJson<{
+      data?: HuangguoVideoItem & {
+        counts?: {
+          collect?: number;
+          comment?: number;
+          hot?: number;
+          like?: number;
+        };
       };
-    }>(url);
+    }>(url, { ttlMs: DETAIL_TTL_MS, validateEnvelope: true });
 
-    if (data?.data?.episodes && data.data.episodes.length > 0) {
-      const cover = normalizeImageUrl(data.data.cover);
-      const episodes: Episode[] = data.data.episodes.map((ep) => ({
-        number: ep.ep_num,
-        title: ep.title || `第 ${ep.ep_num} 集`,
-        hook: '',
-        durationSeconds: Number(ep.duration) || 90,
-        subtitles: [],
-        posterUrl: cover || undefined,
-      }));
+    const raw = res?.data;
+    if (!raw) return undefined;
+
+    const drama = transformHuangguoItemToDrama({ ...raw, id: raw.id ?? dramaId }, 0);
+    drama.detailLoaded = true;
+
+    if (drama.episodes.length > 0) {
       return {
-        episodes,
-        synopsis: data.data.description,
-        totalEpisodes: data.data.episode_count || episodes.length,
-        posterUrl: cover || undefined,
+        episodes: drama.episodes,
+        synopsis: drama.synopsis || undefined,
+        totalEpisodes: drama.totalEpisodes,
+        posterUrl: drama.posterUrl || undefined,
+        title: drama.title,
+        category: drama.category,
+        genres: drama.genres,
+        status: drama.status,
+        rating: drama.rating,
+        heatScore: drama.heatScore,
+        playCountLabel: drama.playCountLabel,
+        drama,
       };
     }
   } catch (err) {
@@ -728,17 +814,29 @@ export async function fetchDramaDetail(
   return undefined;
 }
 
+export async function fetchDramaById(
+  baseUrl: string,
+  dramaId: string
+): Promise<Drama | null> {
+  const activeBase = normalizeBaseUrl(baseUrl || '');
+  if (!activeBase) {
+    return DEMO_DRAMAS.find((d) => d.id === dramaId) ?? null;
+  }
+  const detail = await fetchDramaDetail(activeBase, dramaId);
+  return detail?.drama ?? null;
+}
+
 export async function searchRemoteDramas(baseUrl: string, query: string): Promise<Drama[]> {
   const q = query.trim();
   if (!q) return [];
   const base = normalizeBaseUrl(baseUrl);
   const url = `${base}/api/search?q=${encodeURIComponent(q)}`;
   try {
-    const res = await fetchJsonWithTimeout<{
+    const res = await requestJson<{
       data?: {
         items?: HuangguoVideoItem[];
       };
-    }>(url);
+    }>(url, { ttlMs: 30 * 1000, validateEnvelope: true });
     const items = res?.data?.items || [];
     return items.map((item, idx) => transformHuangguoItemToDrama(item, idx));
   } catch (err) {
@@ -751,11 +849,11 @@ export async function fetchHotSearchKeywords(baseUrl: string): Promise<string[]>
   const base = normalizeBaseUrl(baseUrl);
   const url = `${base}/api/search/hot`;
   try {
-    const res = await fetchJsonWithTimeout<{
+    const res = await requestJson<{
       data?: {
         items?: Array<{ word: string }>;
       };
-    }>(url);
+    }>(url, { ttlMs: 5 * 60 * 1000 });
     const items = res?.data?.items;
     if (Array.isArray(items) && items.length > 0) {
       return items.map((i) => i.word).filter(Boolean);
@@ -771,6 +869,115 @@ export interface CatalogResponse {
   topics: Topic[];
   source: 'demo' | 'custom';
   warning?: string;
+}
+
+export async function fetchTopics(baseUrl: string): Promise<Topic[]> {
+  const activeBase = normalizeBaseUrl(baseUrl || '');
+  if (!activeBase) {
+    return DEMO_TOPICS;
+  }
+
+  try {
+    const topicsRes = await requestJson<{
+      data?: {
+        items?: HuangguoTopicItem[];
+      };
+    }>(`${activeBase}/api/topics`, { ttlMs: CATALOG_TTL_MS, validateEnvelope: true });
+    const topicItems = topicsRes?.data?.items || [];
+    return topicItems.map((t, idx) => transformTopicItem(t, idx));
+  } catch (err) {
+    console.warn('[dramaApi] fetchTopics failed:', err);
+    return [];
+  }
+}
+
+export interface TopicDetailResult {
+  topic: Topic;
+  dramas: Drama[];
+  total: number;
+  page: number;
+  hasMore: boolean;
+  relatedTopics: Topic[];
+}
+
+export async function fetchTopicDetail(
+  baseUrl: string,
+  slugOrId: string,
+  page = 1,
+  size = 24
+): Promise<TopicDetailResult | null> {
+  const activeBase = normalizeBaseUrl(baseUrl || '');
+  if (!activeBase) {
+    const matched = DEMO_TOPICS.find((t) => t.id === slugOrId || t.slug === slugOrId);
+    if (!matched) return null;
+    const idSet = new Set(matched.dramaIds);
+    const dramas = DEMO_DRAMAS.filter((d) => idSet.has(d.id));
+    return {
+      topic: matched,
+      dramas,
+      total: dramas.length,
+      page: 1,
+      hasMore: false,
+      relatedTopics: DEMO_TOPICS.filter((t) => t.id !== matched.id),
+    };
+  }
+
+  // Live huangguoai /api/topics/:slug requires the slug (numeric IDs return status=0)
+  let resolvedSlug = topicIdToSlugCache.get(slugOrId) || slugOrId;
+  if (/^\d+$/.test(resolvedSlug) && !topicIdToSlugCache.has(resolvedSlug)) {
+    const allTopics = await fetchTopics(activeBase);
+    const found = allTopics.find(
+      (t) => t.id === slugOrId || t.slug === slugOrId
+    );
+    if (found?.slug) {
+      resolvedSlug = found.slug;
+    }
+  }
+
+  try {
+    const url = `${activeBase}/api/topics/${encodeURIComponent(resolvedSlug)}?page=${page}&size=${size}`;
+    const res = await requestJson<{
+      data?: {
+        topic?: HuangguoTopicItem;
+        videos?: {
+          items?: HuangguoVideoItem[];
+          pagination?: { page?: number; pages?: number; size?: number; total?: number };
+        };
+        related?: HuangguoTopicItem[];
+      };
+    }>(url, { ttlMs: CATALOG_TTL_MS, validateEnvelope: true });
+
+    const data = res?.data;
+    if (!data?.topic) return null;
+
+    const rawItems = data.videos?.items || [];
+    const dramas = rawItems.map((item, idx) =>
+      transformHuangguoItemToDrama(item, (page - 1) * size + idx)
+    );
+    const topic = transformTopicItem(data.topic, 0);
+    topic.dramaIds = dramas.map((d) => d.id);
+
+    const pagination = data.videos?.pagination;
+    const total = pagination?.total ?? topic.videoCount ?? dramas.length;
+    const currentPage = pagination?.page ?? page;
+    const totalPages = pagination?.pages ?? Math.ceil(total / size);
+
+    const relatedTopics = Array.isArray(data.related)
+      ? data.related.map((rt, idx) => transformTopicItem(rt, idx))
+      : [];
+
+    return {
+      topic,
+      dramas,
+      total,
+      page: currentPage,
+      hasMore: currentPage < totalPages,
+      relatedTopics,
+    };
+  } catch (err) {
+    console.warn(`[dramaApi] fetchTopicDetail failed for "${slugOrId}":`, err);
+    return null;
+  }
 }
 
 export async function loadDramaCatalog(config: ApiConfig): Promise<CatalogResponse> {
@@ -792,68 +999,43 @@ export async function loadDramaCatalog(config: ApiConfig): Promise<CatalogRespon
     };
   }
 
-  // 1. Try huangguoai API first (/api/videos?page=1&size=30&sort=new)
+  // 1. Try huangguoai JSON APIs in parallel (/api/videos + /api/topics)
   try {
     const huangguoUrl = `${activeBase}/api/videos?page=1&size=30&sort=new`;
-    const res = await fetchJsonWithTimeout<{
-      data?: {
-        items?: HuangguoVideoItem[];
-        pagination?: { total: number };
-      };
-    }>(huangguoUrl);
+    const [videosRes, topicsList] = await Promise.all([
+      requestJson<{
+        data?: {
+          items?: HuangguoVideoItem[];
+          pagination?: { total: number };
+        };
+      }>(huangguoUrl, { ttlMs: CATALOG_TTL_MS, validateEnvelope: true }),
+      fetchTopics(activeBase),
+    ]);
 
-    const items = res?.data?.items;
+    const items = videosRes?.data?.items;
     if (Array.isArray(items) && items.length > 0) {
       const dramas = items.map((item, idx) => transformHuangguoItemToDrama(item, idx));
-
-      // Fetch topics from /api/topics
-      let topics: Topic[] = [];
-      try {
-        const topicsRes = await fetchJsonWithTimeout<{
-          data?: {
-            items?: HuangguoTopicItem[];
-          };
-        }>(`${activeBase}/api/topics`);
-        const topicItems = topicsRes?.data?.items || [];
-        topics = topicItems.map((t, idx) => ({
-          id: String(t.id || t.slug || `topic-${idx + 1}`),
-          title: t.title,
-          subtitle: (t.intro || '').slice(0, 50) + ((t.intro || '').length > 50 ? '...' : ''),
-          coverUrl: normalizeImageUrl(t.cover) || dramas[idx % dramas.length].posterUrl,
-          dramaIds: dramas.slice(idx * 2, idx * 2 + 3).map((d) => d.id),
-          accentNote: `共 ${t.video_count || 0} 部短剧`,
-        }));
-      } catch {
-        topics = [
-          {
-            id: 'topic-hg-hot',
-            title: '黄果热门短剧精选',
-            subtitle: '高人气、高评分短剧与漫剧合辑',
-            coverUrl: dramas[0].posterUrl,
-            dramaIds: dramas.slice(0, 4).map((d) => d.id),
-            accentNote: `共 ${dramas.length} 部剧集`,
-          },
-        ];
-      }
-
       return {
         dramas,
-        topics,
+        topics: topicsList,
         source: 'custom',
       };
     }
   } catch {
-    // If /api/videos failed, try standard /dramas endpoint next
+    // If /api/videos failed, try generic /dramas endpoint next
   }
 
   // 2. Try generic standard /dramas endpoint
   try {
-    const dramasPayload = await fetchJsonWithTimeout<unknown>(`${activeBase}/dramas`);
+    const dramasPayload = await requestJson<unknown>(`${activeBase}/dramas`, {
+      ttlMs: CATALOG_TTL_MS,
+    });
     const rawDramas = unwrapArray<Partial<Drama>>(dramasPayload);
 
     if (rawDramas.length > 0) {
       const dramas = rawDramas.map((item, idx) => {
         const posterUrl = item.posterUrl ? normalizeImageUrl(item.posterUrl) : COVER_PLACEHOLDER_DATA_URL;
+        const heatScore = typeof item.heatScore === 'number' ? item.heatScore : undefined;
         return {
           id: typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `custom-drama-${idx + 1}`,
           title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : `未命名短剧 ${idx + 1}`,
@@ -865,44 +1047,40 @@ export async function loadDramaCatalog(config: ApiConfig): Promise<CatalogRespon
           status: item.status === '已完结' ? '已完结' : '连载中',
           totalEpisodes: typeof item.totalEpisodes === 'number' && item.totalEpisodes > 0 ? item.totalEpisodes : 1,
           updatedEpisodes: typeof item.updatedEpisodes === 'number' && item.updatedEpisodes > 0 ? item.updatedEpisodes : 1,
-          heatScore: typeof item.heatScore === 'number' ? item.heatScore : 8500 - idx * 120,
-          playCountLabel: typeof item.playCountLabel === 'string' ? item.playCountLabel : '热播中',
-          likesBase: typeof item.likesBase === 'number' ? item.likesBase : 1200,
+          heatScore,
+          playCountLabel: typeof item.playCountLabel === 'string' ? item.playCountLabel : formatHeatLabel(heatScore),
+          likesBase: typeof item.likesBase === 'number' ? item.likesBase : 0,
+          rating: typeof item.rating === 'number' && item.rating > 0 ? item.rating : undefined,
           releaseYear: typeof item.releaseYear === 'string' ? item.releaseYear : '2026',
           studio: typeof item.studio === 'string' ? item.studio : '自定义片源',
-          synopsis: typeof item.synopsis === 'string' ? item.synopsis : '自定义 API 接入的短剧剧目。',
+          synopsis: typeof item.synopsis === 'string' ? item.synopsis : '',
           topicIds: Array.isArray(item.topicIds) ? item.topicIds : [],
-          isFeatured: Boolean(item.isFeatured ?? idx === 0),
-          isNew: Boolean(item.isNew ?? idx < 4),
+          isFeatured: Boolean(item.isFeatured),
+          isNew: Boolean(item.isNew),
           episodes: Array.isArray(item.episodes) ? item.episodes : [],
         } as Drama;
       });
 
       let topics: Topic[] = [];
       try {
-        const topicsPayload = await fetchJsonWithTimeout<unknown>(`${activeBase}/topics`);
+        const topicsPayload = await requestJson<unknown>(`${activeBase}/topics`, {
+          ttlMs: CATALOG_TTL_MS,
+        });
         const rawTopics = unwrapArray<Partial<Topic>>(topicsPayload);
         topics = rawTopics
           .filter((t) => typeof t.title === 'string' && t.title.trim())
           .map((t, idx) => ({
             id: typeof t.id === 'string' ? t.id : `topic-${idx + 1}`,
+            slug: typeof t.slug === 'string' ? t.slug : undefined,
             title: t.title!.trim(),
             subtitle: typeof t.subtitle === 'string' ? t.subtitle : '',
-            coverUrl: t.coverUrl ? normalizeImageUrl(t.coverUrl) : dramas[idx % dramas.length].posterUrl,
-            dramaIds: Array.isArray(t.dramaIds) ? t.dramaIds : dramas.slice(0, 3).map((d) => d.id),
+            coverUrl: t.coverUrl ? normalizeImageUrl(t.coverUrl) : '',
+            dramaIds: Array.isArray(t.dramaIds) ? t.dramaIds : [],
+            videoCount: typeof t.videoCount === 'number' ? t.videoCount : undefined,
             accentNote: typeof t.accentNote === 'string' ? t.accentNote : '精选专题',
           }));
       } catch {
-        topics = [
-          {
-            id: 'topic-custom-all',
-            title: '自定义片源推荐合集',
-            subtitle: '来自您配置的远程短剧片源接口',
-            coverUrl: dramas[0].heroUrl ?? dramas[0].posterUrl,
-            dramaIds: dramas.slice(0, 4).map((d) => d.id),
-            accentNote: `共 ${dramas.length} 部剧集`,
-          },
-        ];
+        topics = [];
       }
 
       return {
@@ -924,7 +1102,7 @@ export async function loadDramaCatalog(config: ApiConfig): Promise<CatalogRespon
       dramas: [],
       topics: [],
       source: 'custom',
-      warning: `片源接口连接受阻（${reason}）。请确保本地代理开启（如 127.0.0.1:7897）。`,
+      warning: `片源接口连接受阻（${reason}）。请检查网络或切换线路。`,
     };
   }
 
@@ -956,7 +1134,6 @@ function parseCardsFromSectionHtml(htmlChunk: string, defaultCategory: DramaCate
   const cardRegex = /<div class=["']hg-drama-card["'][\s\S]*?<\/div>\s*<\/div>\s*<\/div>/g;
   let match: RegExpExecArray | null;
   const dramas: Drama[] = [];
-  let idx = 0;
 
   while ((match = cardRegex.exec(htmlChunk)) !== null) {
     const cardHtml = match[0];
@@ -977,7 +1154,8 @@ function parseCardsFromSectionHtml(htmlChunk: string, defaultCategory: DramaCate
     const posterUrl = normalizeImageUrl(coverMatch ? coverMatch[1] : '');
 
     const scoreMatch = cardHtml.match(/class=["']hg-drama-card__score["']>([^<]+)<\/span>/);
-    const score = scoreMatch ? parseFloat(scoreMatch[1].replace('分', '')) || 9.2 : 9.2;
+    const parsedScore = scoreMatch ? parseFloat(scoreMatch[1].replace('分', '')) : NaN;
+    const rating = Number.isFinite(parsedScore) && parsedScore > 0 ? parsedScore : undefined;
 
     const epMatch = cardHtml.match(/class=["']hg-drama-card__episode["']>([^<]+)<\/span>/);
     const epText = epMatch ? epMatch[1].trim() : '';
@@ -1001,22 +1179,21 @@ function parseCardsFromSectionHtml(htmlChunk: string, defaultCategory: DramaCate
       id,
       title,
       tagline: tags.length > 0 ? tags.slice(0, 3).join(' · ') : '精选微短剧',
-      category: defaultCategory === '黄果原创' ? '黄果原创' : (tags.includes('漫剧') ? '漫剧' : '短剧'),
+      category: defaultCategory === '黄果原创' ? '黄果原创' : tags.includes('漫剧') ? '漫剧' : '短剧',
       genres: tags.length > 0 ? tags : ['都市'],
       posterUrl,
       heroUrl: posterUrl,
       status: epText.includes('全') || epText.includes('完结') ? '已完结' : '连载中',
       totalEpisodes,
       updatedEpisodes: totalEpisodes,
-      heatScore: 10000 - idx * 150,
-      playCountLabel: views || '热播中',
-      likesBase: 3500 - idx * 80,
-      rating: score,
+      playCountLabel: views || undefined,
+      likesBase: 0,
+      rating,
       releaseYear: '2026',
       studio: isOriginal ? '黄果原创' : '黄果短剧',
-      synopsis: `${title}，精选短剧内容。`,
+      synopsis: '',
       topicIds: [],
-      isFeatured: isOriginal || idx < 3,
+      isFeatured: isOriginal,
       isNew,
       episodes: Array.from({ length: totalEpisodes }, (_, i) => ({
         number: i + 1,
@@ -1024,10 +1201,9 @@ function parseCardsFromSectionHtml(htmlChunk: string, defaultCategory: DramaCate
         hook: '',
         durationSeconds: 90,
         subtitles: [],
-        posterUrl,
+        posterUrl: posterUrl || undefined,
       })),
     });
-    idx++;
   }
   return dramas;
 }
@@ -1052,6 +1228,7 @@ function parseTopicsFromSectionHtml(htmlChunk: string): Topic[] {
     if (title) {
       topics.push({
         id: slug || title,
+        slug: slug || undefined,
         title,
         subtitle: desc,
         coverUrl: cover,
@@ -1098,26 +1275,21 @@ export function parseHomeSectionsFromHtml(html: string): HomeSectionsData | null
 }
 
 export function deriveHomeSections(dramas: Drama[], topics: Topic[]): HomeSectionsData {
-  // 1. 黄果原创: category === '黄果原创' or studio includes '原创'
   const original = dramas.filter(
     (d) => d.category === '黄果原创' || d.studio?.includes('原创')
   );
   const finalOriginal = original.length >= 4 ? original : dramas.slice(0, 6);
 
-  // 2. 精选推荐: isFeatured or rating >= 9.0
   const featured = dramas.filter(
     (d) => d.isFeatured || (d.rating && d.rating >= 9.0)
   );
   const finalFeatured =
     featured.length >= 4
       ? featured
-      : [...dramas].sort((a, b) => (b.rating || 0) - (a.rating || 0)).slice(0, 6);
+      : [...dramas].sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0)).slice(0, 6);
 
-  // 3. 最近上新: since dramas is sorted by sort=new, first 8 items are the latest
   const latest = [...dramas].slice(0, 8);
-
-  // 4. 热播短剧: sorted by heatScore descending
-  const hot = [...dramas].sort((a, b) => b.heatScore - a.heatScore).slice(0, 8);
+  const hot = [...dramas].sort((a, b) => (b.heatScore ?? 0) - (a.heatScore ?? 0)).slice(0, 8);
 
   return {
     original: finalOriginal.slice(0, 6),
@@ -1128,37 +1300,81 @@ export function deriveHomeSections(dramas: Drama[], topics: Topic[]): HomeSectio
   };
 }
 
+async function fetchHomeHtmlFallback(normalizedBase: string): Promise<HomeSectionsData | null> {
+  try {
+    const homeUrl = normalizedBase.endsWith('/') ? normalizedBase : `${normalizedBase}/`;
+    const html = await requestText(homeUrl, { ttlMs: CATALOG_TTL_MS });
+    return parseHomeSectionsFromHtml(html);
+  } catch (err) {
+    console.warn('[dramaApi] fetchHomeSections HTML fallback failed:', err);
+    return null;
+  }
+}
+
 export async function fetchHomeSections(
   baseUrl?: string,
   dramas: Drama[] = [],
   topics: Topic[] = []
 ): Promise<HomeSectionsData> {
-  const normalized = baseUrl ? normalizeBaseUrl(baseUrl) : normalizeBaseUrl('https://huangguoai.com');
+  const normalized = normalizeBaseUrl(baseUrl || 'https://huangguoai.com');
   if (normalized) {
+    // 1. Primary path: structured JSON endpoints (/api/home + /api/videos?is_original=1 + /api/ranks/hot)
     try {
-      const homeUrl = normalized.endsWith('/') ? normalized : `${normalized}/`;
-      const res = await fetch(homeUrl, {
-        method: 'GET',
-        headers: {
-          Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        },
-      });
-
-      if (res.ok) {
-        const html = await res.text();
-        const parsed = parseHomeSectionsFromHtml(html);
-        if (parsed && (parsed.original.length > 0 || parsed.featured.length > 0)) {
-          return {
-            original: parsed.original.length > 0 ? parsed.original : dramas.slice(0, 6),
-            featured: parsed.featured.length > 0 ? parsed.featured : dramas.slice(0, 6),
-            latest: parsed.latest.length > 0 ? parsed.latest : dramas.slice(0, 8),
-            hot: parsed.hot.length > 0 ? parsed.hot : dramas.slice(0, 8),
-            topics: parsed.topics.length > 0 ? parsed.topics : topics,
+      const [homeRes, originalRes, hotList] = await Promise.all([
+        requestJson<{
+          data?: {
+            featured?: HuangguoVideoItem[];
+            latest?: HuangguoVideoItem[];
+            topic_rec?: HuangguoTopicItem[];
           };
-        }
+        }>(`${normalized}/api/home`, { ttlMs: CATALOG_TTL_MS, validateEnvelope: true }).catch(() => null),
+        requestJson<{
+          data?: {
+            items?: HuangguoVideoItem[];
+          };
+        }>(`${normalized}/api/videos?is_original=1&page=1&size=6&sort=new`, {
+          ttlMs: CATALOG_TTL_MS,
+          validateEnvelope: true,
+        }).catch(() => null),
+        fetchRankings(normalized, 'hot', 1, 8).catch(() => []),
+      ]);
+
+      const featured = (homeRes?.data?.featured || []).map((item, idx) =>
+        transformHuangguoItemToDrama(item, idx)
+      );
+      const latest = (homeRes?.data?.latest || []).map((item, idx) =>
+        transformHuangguoItemToDrama(item, idx)
+      );
+      const original = (originalRes?.data?.items || []).map((item, idx) =>
+        transformHuangguoItemToDrama(item, idx)
+      );
+      const homeTopics = (homeRes?.data?.topic_rec || []).map((t, idx) =>
+        transformTopicItem(t, idx)
+      );
+
+      if (original.length > 0 || featured.length > 0 || latest.length > 0 || hotList.length > 0) {
+        return {
+          original: original.length > 0 ? original : dramas.slice(0, 6),
+          featured: featured.length > 0 ? featured : dramas.slice(0, 6),
+          latest: latest.length > 0 ? latest : dramas.slice(0, 8),
+          hot: hotList.length > 0 ? hotList.slice(0, 8) : dramas.slice(0, 8),
+          topics: homeTopics.length > 0 ? homeTopics : topics,
+        };
       }
     } catch (err) {
-      console.warn('[dramaApi] fetchHomeSections HTML parse failed, falling back to derived:', err);
+      console.warn('[dramaApi] fetchHomeSections JSON endpoints failed, trying HTML fallback:', err);
+    }
+
+    // 2. Secondary fallback: isolated HTML parsing for HTML-only mirrors
+    const parsed = await fetchHomeHtmlFallback(normalized);
+    if (parsed && (parsed.original.length > 0 || parsed.featured.length > 0 || parsed.latest.length > 0)) {
+      return {
+        original: parsed.original.length > 0 ? parsed.original : dramas.slice(0, 6),
+        featured: parsed.featured.length > 0 ? parsed.featured : dramas.slice(0, 6),
+        latest: parsed.latest.length > 0 ? parsed.latest : dramas.slice(0, 8),
+        hot: parsed.hot.length > 0 ? parsed.hot : dramas.slice(0, 8),
+        topics: parsed.topics.length > 0 ? parsed.topics : topics,
+      };
     }
   }
 
@@ -1195,7 +1411,7 @@ export async function fetchChannelDramas(
         filtered = filtered.filter((d) => d.category === '短剧');
       }
     } else if (channel === '排行榜') {
-      filtered = [...DEMO_DRAMAS].sort((a, b) => b.heatScore - a.heatScore);
+      filtered = [...DEMO_DRAMAS].sort((a, b) => (b.heatScore ?? 0) - (a.heatScore ?? 0));
     }
     const start = (page - 1) * size;
     const pageItems = filtered.slice(start, start + size);
@@ -1211,7 +1427,6 @@ export async function fetchChannelDramas(
   params.set('page', String(page));
   params.set('size', String(size));
 
-  // 子筛选优先级高于全局排序 ('hot' | 'recommended' -> sort=hot, 'latest' -> sort=new)
   let effectiveSort = sortMode;
   if (subFilter === 'hot' || subFilter === 'recommended') {
     effectiveSort = 'hot';
@@ -1232,10 +1447,6 @@ export async function fetchChannelDramas(
     params.set('cate_id', '27');
     params.set('sort', effectiveSort);
   } else if (channel === '黄果原创') {
-    // 对齐 huangguoai.com 官方频道:
-    // /original/ -> is_original=1
-    // /original/manju/ -> is_original=1&cate_id=25
-    // /original/duanju/ -> is_original=1&cate_id=24
     params.set('is_original', '1');
     if (subFilter === 'manju') {
       params.set('cate_id', '25');
@@ -1251,12 +1462,12 @@ export async function fetchChannelDramas(
 
   const url = `${activeBase}/api/videos?${params.toString()}`;
   try {
-    const res = await fetchJsonWithTimeout<{
+    const res = await requestJson<{
       data?: {
         items?: HuangguoVideoItem[];
         pagination?: { total: number };
       };
-    }>(url);
+    }>(url, { ttlMs: 60 * 1000, validateEnvelope: true });
 
     const items = res?.data?.items || [];
     const total = res?.data?.pagination?.total || items.length;
@@ -1297,14 +1508,13 @@ export async function testCustomApiEndpoint(baseUrl: string): Promise<{
   const normalized = normalizeBaseUrl(baseUrl);
   const start = performance.now();
 
-  // Test huangguoai format first
   try {
-    const hgPayload = await fetchJsonWithTimeout<{
+    const hgPayload = await requestJson<{
       data?: {
         items?: HuangguoVideoItem[];
         pagination?: { total: number };
       };
-    }>(`${normalized}/api/videos?page=1&size=5`);
+    }>(`${normalized}/api/videos?page=1&size=5`, { timeoutMs: 8000, forceRefresh: true });
 
     const latencyMs = Math.round(performance.now() - start);
     const items = hgPayload?.data?.items || [];
@@ -1322,9 +1532,11 @@ export async function testCustomApiEndpoint(baseUrl: string): Promise<{
     // try generic
   }
 
-  // Test generic /dramas
   try {
-    const payload = await fetchJsonWithTimeout<unknown>(`${normalized}/dramas`);
+    const payload = await requestJson<unknown>(`${normalized}/dramas`, {
+      timeoutMs: 8000,
+      forceRefresh: true,
+    });
     const list = unwrapArray<unknown>(payload);
     const latencyMs = Math.round(performance.now() - start);
 
@@ -1350,6 +1562,64 @@ export async function testCustomApiEndpoint(baseUrl: string): Promise<{
   }
 }
 
+/**
+ * Fetches real server-backed ranking lists:
+ * - 'hot' -> GET /api/ranks/hot
+ * - 'recommend' -> GET /api/ranks/recommend
+ * - 'potential' -> GET /api/ranks/potential
+ * - 'new' -> GET /api/videos?sort=new
+ * - 'comic' -> GET /api/videos?cate_id=25&sort=hot
+ */
+export async function fetchRankings(
+  baseUrl: string,
+  type: RankingType,
+  page = 1,
+  size = 20
+): Promise<Drama[]> {
+  const activeBase = normalizeBaseUrl(baseUrl || '');
+  if (!activeBase) {
+    return deriveRankings(DEMO_DRAMAS, type).slice(0, size);
+  }
+
+  const endpoint =
+    type === 'hot' || type === 'recommend' || type === 'potential'
+      ? `${activeBase}/api/ranks/${type}`
+      : type === 'comic'
+        ? `${activeBase}/api/videos?page=${page}&size=${size}&cate_id=25&sort=hot`
+        : `${activeBase}/api/videos?page=${page}&size=${size}&sort=new`;
+
+  try {
+    const res = await requestJson<{
+      data?: {
+        items?: HuangguoVideoItem[];
+      };
+    }>(endpoint, { ttlMs: CATALOG_TTL_MS, validateEnvelope: true });
+
+    const items = res?.data?.items || [];
+    if (items.length > 0) {
+      return items.slice(0, size).map((item, idx) => transformHuangguoItemToDrama(item, idx));
+    }
+
+    // If /api/ranks/:type returned empty, fallback to /api/videos?sort=hot for 'hot'
+    if (type === 'hot' || type === 'recommend' || type === 'potential') {
+      const fallbackSort = type === 'potential' ? 'new' : 'hot';
+      const fallbackRes = await requestJson<{
+        data?: { items?: HuangguoVideoItem[] };
+      }>(`${activeBase}/api/videos?page=${page}&size=${size}&sort=${fallbackSort}`, {
+        ttlMs: CATALOG_TTL_MS,
+        validateEnvelope: true,
+      });
+      return (fallbackRes?.data?.items || []).map((item, idx) =>
+        transformHuangguoItemToDrama(item, idx)
+      );
+    }
+  } catch (err) {
+    console.warn(`[dramaApi] fetchRankings failed for type="${type}":`, err);
+  }
+
+  return [];
+}
+
 export function deriveRankings(dramas: Drama[], type: RankingType): Drama[] {
   const copy = [...dramas];
   if (type === 'comic') {
@@ -1360,11 +1630,11 @@ export function deriveRankings(dramas: Drama[], type: RankingType): Drama[] {
         const aComic = a.category === '漫剧' ? 1 : 0;
         const bComic = b.category === '漫剧' ? 1 : 0;
         if (aComic !== bComic) return bComic - aComic;
-        return b.heatScore - a.heatScore;
+        return (b.heatScore ?? 0) - (a.heatScore ?? 0);
       });
   }
 
-  if (type === 'new') {
+  if (type === 'new' || type === 'potential') {
     return copy.sort((a, b) => {
       const aNew = a.isNew ? 1 : 0;
       const bNew = b.isNew ? 1 : 0;
@@ -1373,7 +1643,16 @@ export function deriveRankings(dramas: Drama[], type: RankingType): Drama[] {
     });
   }
 
-  return copy.sort((a, b) => b.heatScore - a.heatScore);
+  if (type === 'recommend') {
+    return copy.sort((a, b) => {
+      const aFeat = a.isFeatured ? 1 : 0;
+      const bFeat = b.isFeatured ? 1 : 0;
+      if (aFeat !== bFeat) return bFeat - aFeat;
+      return (b.rating ?? 0) - (a.rating ?? 0);
+    });
+  }
+
+  return copy.sort((a, b) => (b.heatScore ?? 0) - (a.heatScore ?? 0));
 }
 
 export function filterDramasByQuery(dramas: Drama[], rawQuery: string): Drama[] {
@@ -1393,4 +1672,122 @@ export function filterDramasByQuery(dramas: Drama[], rawQuery: string): Drama[] 
       .toLowerCase();
     return haystack.includes(q);
   });
+}
+
+export interface VersionCheckResult {
+  ok: boolean;
+  currentVersion: string;
+  latestVersion?: string;
+  hasUpdate: boolean;
+  releaseName?: string;
+  releaseNotes?: string;
+  releaseUrl?: string;
+  downloadUrl?: string;
+  publishedAt?: string;
+  error?: string;
+}
+
+export function compareSemver(a: string, b: string): number {
+  const pa = a.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const na = pa[i] ?? 0;
+    const nb = pb[i] ?? 0;
+    if (na > nb) return 1;
+    if (na < nb) return -1;
+  }
+  return 0;
+}
+
+/**
+ * Checks GitHub Releases API (with raw package.json fallback on 403/404)
+ * to compare current client version against the latest release.
+ */
+export async function fetchLatestVersionInfo(
+  currentVersion = '2.5.0',
+  options?: { forceRefresh?: boolean; repo?: string }
+): Promise<VersionCheckResult> {
+  const repo = options?.repo || DEFAULT_GITHUB_REPO;
+  const releasesApiUrl = `https://api.github.com/repos/${repo}/releases/latest`;
+  const rawPkgUrl = `https://raw.githubusercontent.com/${repo}/main/package.json`;
+  const fallbackReleaseUrl = `https://github.com/${repo}/releases`;
+
+  try {
+    const release = await requestJson<{
+      tag_name?: string;
+      name?: string;
+      body?: string;
+      html_url?: string;
+      published_at?: string;
+      assets?: Array<{ name?: string; browser_download_url?: string }>;
+    }>(releasesApiUrl, {
+      headers: { Accept: 'application/vnd.github+json' },
+      timeoutMs: 8000,
+      ttlMs: VERSION_TTL_MS,
+      forceRefresh: options?.forceRefresh,
+    });
+
+    const latestVersion = (release.tag_name || '').replace(/^v/i, '').trim();
+    if (latestVersion) {
+      const apkAsset = release.assets?.find(
+        (a) => typeof a.name === 'string' && a.name.toLowerCase().endsWith('.apk')
+      );
+      return {
+        ok: true,
+        currentVersion,
+        latestVersion,
+        hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
+        releaseName: release.name || `v${latestVersion}`,
+        releaseNotes: release.body,
+        releaseUrl: release.html_url || fallbackReleaseUrl,
+        downloadUrl: apkAsset?.browser_download_url || release.html_url || fallbackReleaseUrl,
+        publishedAt: release.published_at,
+      };
+    }
+  } catch (err) {
+    // Fallback to raw package.json if GitHub Releases returns 404 (no releases yet) or 403 (API rate limit)
+    const status = err instanceof ApiAdapterError ? err.status : undefined;
+    if (status === 403 || status === 404) {
+      try {
+        const pkg = await requestJson<{ version?: string }>(rawPkgUrl, {
+          timeoutMs: 8000,
+          ttlMs: VERSION_TTL_MS,
+          forceRefresh: options?.forceRefresh,
+        });
+        const latestVersion = (pkg.version || '').replace(/^v/i, '').trim();
+        if (latestVersion) {
+          return {
+            ok: true,
+            currentVersion,
+            latestVersion,
+            hasUpdate: compareSemver(latestVersion, currentVersion) > 0,
+            releaseName: `v${latestVersion}`,
+            releaseUrl: fallbackReleaseUrl,
+          };
+        }
+      } catch (rawErr) {
+        return {
+          ok: false,
+          currentVersion,
+          hasUpdate: false,
+          error: rawErr instanceof Error ? rawErr.message : '版本检查失败，请稍后重试',
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      currentVersion,
+      hasUpdate: false,
+      error: err instanceof Error ? err.message : '无法连接版本检查服务，请检查网络',
+    };
+  }
+
+  return {
+    ok: false,
+    currentVersion,
+    hasUpdate: false,
+    error: '未获取到有效的版本发布信息',
+  };
 }

@@ -67,7 +67,7 @@ export interface TagCatalogResult {
   dramas: Drama[];
 }
 
-export type RankingType = 'hot' | 'new' | 'comic';
+export type RankingType = 'hot' | 'recommend' | 'potential' | 'new' | 'comic';
 
 export type AppTab = 'discover' | 'theater' | 'search' | 'profile';
 
@@ -124,26 +124,47 @@ export interface Drama {
   status: '连载中' | '已完结';
   totalEpisodes: number;
   updatedEpisodes: number;
-  heatScore: number;
-  playCountLabel: string;
+  heatScore?: number;
+  playCountLabel?: string;
   likesBase: number;
   rating?: number;
+  metricLabel?: string;
+  metricValue?: number;
+  rank?: number;
   releaseYear: string;
   studio: string;
   synopsis: string;
   topicIds: string[];
   isFeatured?: boolean;
   isNew?: boolean;
+  detailLoaded?: boolean;
   episodes: Episode[];
 }
 
 export interface Topic {
   id: string;
+  slug?: string;
   title: string;
   subtitle: string;
   coverUrl: string;
   dramaIds: string[];
+  videoCount?: number;
   accentNote: string;
+}
+
+export interface DramaSnapshot {
+  id: string;
+  title: string;
+  posterUrl: string;
+  category?: DramaCategory;
+  genres?: DramaGenre[];
+  totalEpisodes?: number;
+  updatedEpisodes?: number;
+  status?: '连载中' | '已完结';
+  tagline?: string;
+  studio?: string;
+  synopsis?: string;
+  savedAt?: number;
 }
 
 export interface WatchHistoryEntry {
@@ -152,6 +173,18 @@ export interface WatchHistoryEntry {
   progressSeconds: number;
   durationSeconds: number;
   updatedAt: number;
+  title?: string;
+  posterUrl?: string;
+  category?: DramaCategory;
+  totalEpisodes?: number;
+  lastEpisodeNumber?: number;
+  genres?: DramaGenre[];
+  status?: '连载中' | '已完结';
+}
+
+export interface FavoriteDramaEntry extends DramaSnapshot {
+  dramaId: string;
+  addedAt: number;
 }
 
 export interface ApiConfig {
@@ -162,6 +195,7 @@ export interface ApiConfig {
 
 export interface UserLibraryState {
   followedIds: string[];
+  followedItems: Record<string, FavoriteDramaEntry>;
   likedEpisodeKeys: string[];
   watchHistory: WatchHistoryEntry[];
   searchHistory: string[];

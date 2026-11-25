@@ -6,7 +6,11 @@ import { LineSelectorModal } from './components/LineSelectorModal';
 import { ProfileView } from './components/ProfileView';
 import { SearchView } from './components/SearchView';
 import { TheaterPlayer } from './components/TheaterPlayer';
-import { useUserLibrary } from './hooks/useUserLibrary';
+import {
+  extractDramaSnapshot,
+  snapshotToDrama,
+  useUserLibrary,
+} from './hooks/useUserLibrary';
 import { fetchDramaDetail, loadDramaCatalog } from './services/dramaApi';
 import { DEFAULT_PERMANENT_DOMAINS, DEFAULT_SPEED_LINES } from './services/publishLines';
 import Media3Player, { isNativeMedia3Available } from './plugins/media3Player';
@@ -56,12 +60,47 @@ export function BrandLogo({ compact = false }: { compact?: boolean }) {
   );
 }
 
+function mergeDramaRecord(
+  existing: Drama | undefined,
+  incoming: Drama,
+  detailLoaded: boolean
+): Drama {
+  if (!existing) return incoming;
+  const keepExistingEpisodes =
+    detailLoaded ||
+    (existing.episodes.length > incoming.episodes.length &&
+      existing.episodes.length > 1);
+  const posterUrl = detailLoaded
+    ? existing.posterUrl || incoming.posterUrl
+    : incoming.posterUrl || existing.posterUrl;
+  return {
+    ...existing,
+    ...incoming,
+    posterUrl,
+    heroUrl: detailLoaded
+      ? existing.heroUrl || incoming.heroUrl || posterUrl
+      : incoming.heroUrl || existing.heroUrl || posterUrl,
+    episodes: keepExistingEpisodes ? existing.episodes : incoming.episodes,
+    totalEpisodes: keepExistingEpisodes
+      ? Math.max(existing.totalEpisodes, incoming.totalEpisodes || 0)
+      : incoming.totalEpisodes || existing.totalEpisodes,
+    updatedEpisodes: keepExistingEpisodes
+      ? Math.max(existing.updatedEpisodes, incoming.updatedEpisodes || 0)
+      : incoming.updatedEpisodes || existing.updatedEpisodes,
+    synopsis:
+      detailLoaded && existing.synopsis
+        ? existing.synopsis
+        : incoming.synopsis || existing.synopsis,
+  };
+}
+
 export default function App() {
   const {
     state,
     toggleFollow,
     toggleLikeEpisode,
     recordProgress,
+    upsertLibrarySnapshots,
     removeHistoryItem,
     clearHistory,
     addSearchTerm,
@@ -74,7 +113,8 @@ export default function App() {
   const [returnTab, setReturnTab] = useState<AppTab>('discover');
   const [selectedCategory, setSelectedCategory] = useState<string>('全部');
   const [selectedTag, setSelectedTag] = useState<string>('全部');
-  const [dramas, setDramas] = useState<Drama[]>([]);
+  const [catalogIds, setCatalogIds] = useState<string[]>([]);
+  const [dramasById, setDramasById] = useState<Record<string, Drama>>({});
   const [topics, setTopics] = useState<Topic[]>([]);
   const [dataSource, setDataSource] = useState<'demo' | 'custom'>('custom');
   const [catalogLoading, setCatalogLoading] = useState(true);
@@ -83,7 +123,6 @@ export default function App() {
   const [currentDramaId, setCurrentDramaId] = useState<string>(
     state.watchHistory[0]?.dramaId ?? ''
   );
-  const [selectedDrama, setSelectedDrama] = useState<Drama | null>(null);
   const [currentEpisodeNumber, setCurrentEpisodeNumber] = useState<number>(
     state.watchHistory[0]?.episodeNumber ?? 1
   );
@@ -92,6 +131,21 @@ export default function App() {
   );
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [isLineModalOpen, setIsLineModalOpen] = useState(false);
+
+  const loadedDetailKeysRef = useRef<Set<string>>(new Set());
+  const loadingDetailKeysRef = useRef<Set<string>>(new Set());
+  const activeApiBase =
+    state.apiConfig.mode === 'custom' ? state.apiConfig.baseUrl.trim() : '';
+  const activeApiBaseRef = useRef<string>(activeApiBase);
+  const dramasByIdRef = useRef<Record<string, Drama>>(dramasById);
+
+  useEffect(() => {
+    activeApiBaseRef.current = activeApiBase;
+  }, [activeApiBase]);
+
+  useEffect(() => {
+    dramasByIdRef.current = dramasById;
+  }, [dramasById]);
 
   // Refs for clean hardware/gesture Back stack handling
   const activeTabRef = useRef<AppTab>(activeTab);
@@ -182,6 +236,8 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toastMessage]);
 
+  const lastCatalogBaseRef = useRef<string | null>(null);
+
   useEffect(() => {
     let cancelled = false;
 
@@ -191,74 +247,166 @@ export default function App() {
       }
       const result = await loadDramaCatalog(state.apiConfig);
       if (cancelled) return;
-      setDramas(result.dramas);
+
+      const baseKey =
+        state.apiConfig.mode === 'custom' ? state.apiConfig.baseUrl.trim() : '';
+      const baseChanged =
+        lastCatalogBaseRef.current !== null && lastCatalogBaseRef.current !== baseKey;
+      lastCatalogBaseRef.current = baseKey;
+
+      setCatalogIds(result.dramas.map((d) => d.id));
+      setDramasById((prev) => {
+        const next: Record<string, Drama> = baseChanged ? {} : { ...prev };
+        for (const item of result.dramas) {
+          const detailLoaded = loadedDetailKeysRef.current.has(`${baseKey}::${item.id}`);
+          next[item.id] = mergeDramaRecord(next[item.id], item, detailLoaded);
+        }
+        return next;
+      });
       setTopics(result.topics);
       setDataSource(result.source);
       setCatalogWarning(result.warning);
       setCatalogLoading(false);
+      upsertLibrarySnapshots(result.dramas);
 
-      if (!result.dramas.some((d) => d.id === currentDramaId) && result.dramas[0]) {
-        setCurrentDramaId(result.dramas[0].id);
-        setCurrentEpisodeNumber(1);
-        setResumeSeconds(0);
-      }
+      setCurrentDramaId((prevId) => prevId || result.dramas[0]?.id || '');
     };
 
     load();
     return () => {
       cancelled = true;
     };
-  }, [state.apiConfig.mode, state.apiConfig.baseUrl]);
+  }, [state.apiConfig.mode, state.apiConfig.baseUrl, upsertLibrarySnapshots]);
+
+  const dramas = useMemo(
+    () =>
+      catalogIds
+        .map((id) => dramasById[id])
+        .filter((d): d is Drama => Boolean(d)),
+    [catalogIds, dramasById]
+  );
+
+  const allKnownDramas = useMemo(() => Object.values(dramasById), [dramasById]);
 
   const activeDrama = useMemo(
     () =>
-      (currentDramaId && selectedDrama?.id === currentDramaId
-        ? selectedDrama
-        : dramas.find((d) => d.id === currentDramaId)) ??
-      selectedDrama ??
+      (currentDramaId ? dramasById[currentDramaId] : undefined) ??
       dramas[0] ??
       null,
-    [selectedDrama, dramas, currentDramaId]
+    [currentDramaId, dramasById, dramas]
   );
 
-  // Automatically fetch full episode list for remote dramas
-  useEffect(() => {
-    if (!state.apiConfig.baseUrl || state.apiConfig.mode !== 'custom') return;
-    const drama = dramas.find((d) => d.id === currentDramaId);
-    if (!drama) return;
+  const theaterDramas = useMemo(() => {
+    if (!activeDrama) return dramas;
+    return dramas.some((d) => d.id === activeDrama.id)
+      ? dramas
+      : [activeDrama, ...dramas];
+  }, [activeDrama, dramas]);
 
-    if (
-      !drama.episodes ||
-      drama.episodes.length <= 1 ||
-      drama.episodes[0]?.title === '第 1 集'
-    ) {
-      fetchDramaDetail(state.apiConfig.baseUrl, currentDramaId).then((detail) => {
-        if (!detail || !detail.episodes || detail.episodes.length === 0) return;
-        setDramas((prev) =>
-          prev.map((d) =>
-            d.id === currentDramaId
-              ? {
-                  ...d,
-                  posterUrl: detail.posterUrl || d.posterUrl,
-                  heroUrl: detail.posterUrl || d.heroUrl,
-                  episodes: detail.episodes.map((ep) => ({
+  const upsertDrama = useCallback(
+    (drama: Drama) => {
+      const detailKey = `${activeApiBaseRef.current}::${drama.id}`;
+      const detailLoaded = loadedDetailKeysRef.current.has(detailKey);
+      setDramasById((prev) => ({
+        ...prev,
+        [drama.id]: mergeDramaRecord(prev[drama.id], drama, detailLoaded),
+      }));
+    },
+    []
+  );
+
+  const ensureDramaDetail = useCallback(
+    (dramaId: string) => {
+      const base = activeApiBase;
+      if (!base || state.apiConfig.mode !== 'custom' || !dramaId) return;
+
+      const detailKey = `${base}::${dramaId}`;
+      if (
+        loadedDetailKeysRef.current.has(detailKey) ||
+        loadingDetailKeysRef.current.has(detailKey)
+      ) {
+        return;
+      }
+
+      loadingDetailKeysRef.current.add(detailKey);
+
+      fetchDramaDetail(base, dramaId)
+        .then((detail) => {
+          loadingDetailKeysRef.current.delete(detailKey);
+          if (activeApiBaseRef.current !== base) return;
+          if (!detail) return;
+
+          // Mark loaded even for 1-episode dramas so we never re-fetch endlessly
+          loadedDetailKeysRef.current.add(detailKey);
+
+          let resolvedForSnapshot: Drama | null = null;
+          setDramasById((prev) => {
+            const existing = prev[dramaId];
+            const baseDrama = existing ?? detail.drama;
+            if (!baseDrama) return prev;
+
+            const poster = detail.posterUrl || baseDrama.posterUrl;
+            const nextEpisodes =
+              detail.episodes && detail.episodes.length > 0
+                ? detail.episodes.map((ep) => ({
                     ...ep,
-                    posterUrl: ep.posterUrl || detail.posterUrl || d.posterUrl,
-                  })),
-                  totalEpisodes: detail.totalEpisodes || detail.episodes.length,
-                  synopsis: detail.synopsis || d.synopsis,
-                }
-              : d
-          )
-        );
-      });
-    }
-  }, [currentDramaId, dramas, state.apiConfig.baseUrl, state.apiConfig.mode]);
+                    posterUrl: ep.posterUrl || poster,
+                  }))
+                : baseDrama.episodes;
+
+            const updated: Drama = {
+              ...baseDrama,
+              title: detail.title || baseDrama.title,
+              category: detail.category || baseDrama.category,
+              genres:
+                detail.genres && detail.genres.length > 0
+                  ? detail.genres
+                  : baseDrama.genres,
+              status: detail.status || baseDrama.status,
+              rating: detail.rating ?? baseDrama.rating,
+              heatScore: detail.heatScore ?? baseDrama.heatScore,
+              playCountLabel: detail.playCountLabel ?? baseDrama.playCountLabel,
+              posterUrl: poster,
+              heroUrl: detail.posterUrl || baseDrama.heroUrl || poster,
+              episodes: nextEpisodes,
+              totalEpisodes:
+                detail.totalEpisodes || nextEpisodes.length || baseDrama.totalEpisodes,
+              updatedEpisodes:
+                detail.totalEpisodes || nextEpisodes.length || baseDrama.updatedEpisodes,
+              synopsis: detail.synopsis || baseDrama.synopsis,
+              detailLoaded: true,
+            };
+            resolvedForSnapshot = updated;
+
+            return {
+              ...prev,
+              [dramaId]: updated,
+            };
+          });
+
+          if (resolvedForSnapshot) {
+            upsertLibrarySnapshots([resolvedForSnapshot]);
+          } else if (detail.drama) {
+            upsertLibrarySnapshots([detail.drama]);
+          }
+        })
+        .catch(() => {
+          loadingDetailKeysRef.current.delete(detailKey);
+        });
+    },
+    [activeApiBase, state.apiConfig.mode, upsertLibrarySnapshots]
+  );
+
+  // Automatically fetch full episode list once per (baseUrl, dramaId)
+  useEffect(() => {
+    if (!currentDramaId) return;
+    ensureDramaDetail(currentDramaId);
+  }, [currentDramaId, ensureDramaDetail]);
 
   const openTheater = useCallback(
     (drama: Drama, episodeNum?: number, startSeconds?: number) => {
-      setSelectedDrama(drama);
-      setDramas((prev) => (prev.some((d) => d.id === drama.id) ? prev : [drama, ...prev]));
+      upsertDrama(drama);
+      upsertLibrarySnapshots([drama]);
 
       const saved = state.watchHistory.find((entry) => entry.dramaId === drama.id);
       const targetEp = episodeNum ?? saved?.episodeNumber ?? 1;
@@ -278,9 +426,10 @@ export default function App() {
       setCurrentEpisodeNumber(targetEp);
       setResumeSeconds(targetTime);
       setActiveTab('theater');
+      ensureDramaDetail(drama.id);
       window.scrollTo({ top: 0 });
     },
-    [pushHistoryLayer, state.watchHistory]
+    [ensureDramaDetail, pushHistoryLayer, state.watchHistory, upsertDrama, upsertLibrarySnapshots]
   );
 
   const exitTheater = useCallback(() => {
@@ -367,17 +516,39 @@ export default function App() {
       setCurrentDramaId(dramaId);
       setCurrentEpisodeNumber(episodeNum);
       setResumeSeconds(startSeconds);
-      setSelectedDrama((prev) => (prev?.id === dramaId ? prev : dramas.find((d) => d.id === dramaId) ?? prev));
+      ensureDramaDetail(dramaId);
     },
-    [dramas]
+    [ensureDramaDetail]
   );
 
   const handleToggleFollow = useCallback(
     (dramaId: string) => {
-      const added = toggleFollow(dramaId);
+      const target = dramasByIdRef.current[dramaId];
+      const added = toggleFollow(target ?? dramaId);
       showToast(added ? '已加入追剧' : '已取消追剧');
     },
     [showToast, toggleFollow]
+  );
+
+  const handleRecordProgress = useCallback(
+    (
+      dramaId: string,
+      episodeNumber: number,
+      progressSeconds: number,
+      durationSeconds: number,
+      immediate = false
+    ) => {
+      const target = dramasByIdRef.current[dramaId];
+      recordProgress(
+        dramaId,
+        episodeNumber,
+        progressSeconds,
+        durationSeconds,
+        immediate,
+        target ? extractDramaSnapshot(target) : undefined
+      );
+    },
+    [recordProgress]
   );
 
   const handleToggleLike = useCallback(
@@ -398,16 +569,15 @@ export default function App() {
 
   const handleEnterTheaterQuick = useCallback(() => {
     if (latestWatched) {
-      const target = dramas.find((d) => d.id === latestWatched.dramaId) ?? activeDrama;
-      if (target) {
-        openTheater(target, latestWatched.episodeNumber, latestWatched.progressSeconds);
-        return;
-      }
+      const target =
+        dramasById[latestWatched.dramaId] ?? snapshotToDrama(latestWatched);
+      openTheater(target, latestWatched.episodeNumber, latestWatched.progressSeconds);
+      return;
     }
     if (activeDrama) {
       openTheater(activeDrama, 1, 0);
     }
-  }, [activeDrama, dramas, latestWatched, openTheater]);
+  }, [activeDrama, dramasById, latestWatched, openTheater]);
 
   return (
     <div
@@ -513,21 +683,10 @@ export default function App() {
             <button
               type="button"
               onClick={openSearchTab}
-              className="flex-1 min-h-[36px] px-3 rounded-xl bg-[#14161D] border border-white/[0.08] flex items-center gap-2 text-xs text-slate-400 active:scale-[0.99] transition-transform min-w-0"
+              className="flex-1 min-h-[38px] px-3.5 rounded-xl bg-[#14161D] border border-white/[0.08] flex items-center gap-2 text-xs text-slate-400 active:scale-[0.99] transition-transform min-w-0"
             >
               <Search className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
               <span className="truncate">搜短剧、漫剧、题材...</span>
-            </button>
-
-            {/* Compact Single Line Switcher */}
-            <button
-              type="button"
-              onClick={openLineModal}
-              aria-label="切换线路与测速"
-              className="min-h-[36px] px-2.5 rounded-xl bg-[#14161D] border border-white/[0.08] text-slate-200 text-xs font-medium inline-flex items-center gap-1 shrink-0 active:scale-95 transition-transform"
-            >
-              <Wifi className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
-              <span className="truncate max-w-[54px]">{currentLineLabel}</span>
             </button>
           </div>
         </header>
@@ -564,7 +723,7 @@ export default function App() {
 
         {activeTab === 'theater' && activeDrama && (
           <TheaterPlayer
-            dramas={dramas}
+            dramas={theaterDramas}
             drama={activeDrama}
             episodeNumber={currentEpisodeNumber}
             initialTimeSeconds={resumeSeconds}
@@ -583,7 +742,7 @@ export default function App() {
             onSelectTag={handleSelectTag}
             onToggleFollow={handleToggleFollow}
             onToggleLike={handleToggleLike}
-            onRecordProgress={recordProgress}
+            onRecordProgress={handleRecordProgress}
             onNotify={showToast}
             onOpenLineSelector={openLineModal}
           />
@@ -591,7 +750,7 @@ export default function App() {
 
         {activeTab === 'search' && (
           <SearchView
-            dramas={dramas}
+            dramas={allKnownDramas}
             searchHistory={state.searchHistory}
             apiBaseUrl={
               state.apiConfig.mode === 'custom' ? state.apiConfig.baseUrl : undefined
@@ -607,14 +766,16 @@ export default function App() {
 
         {activeTab === 'profile' && (
           <ProfileView
-            dramas={dramas}
+            dramas={allKnownDramas}
             followedIds={state.followedIds}
+            followedItems={state.followedItems}
             watchHistory={state.watchHistory}
             apiConfig={state.apiConfig}
             activeDataSource={dataSource}
             currentLineLabel={currentLineLabel}
             onPlayDrama={(drama, ep, sec) => openTheater(drama, ep, sec)}
             onToggleFollow={handleToggleFollow}
+            onEnsureDramaDetail={ensureDramaDetail}
             onRemoveHistoryItem={removeHistoryItem}
             onClearHistory={clearHistory}
             onUpdateApiConfig={updateApiConfig}

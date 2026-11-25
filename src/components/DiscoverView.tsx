@@ -10,6 +10,7 @@ import {
   Tag,
   X,
 } from 'lucide-react';
+import { snapshotToDrama } from '../hooks/useUserLibrary';
 import {
   deriveHomeSections,
   deriveRankings,
@@ -17,6 +18,8 @@ import {
   fetchDramasByTag,
   fetchHomeSections,
   fetchOfficialTags,
+  fetchRankings,
+  fetchTopicDetail,
   type HomeSectionsData,
 } from '../services/dramaApi';
 import {
@@ -51,13 +54,23 @@ interface DiscoverViewProps {
 
 const CHANNEL_TABS = [
   { id: '全部', label: '推荐' },
-  { id: '黄果原创', label: '黄果原创' },
   { id: '短剧', label: '短剧' },
   { id: '漫剧', label: '漫剧' },
+  { id: '黄果原创', label: '黄果原创' },
   { id: 'AI换脸', label: 'AI换脸' },
   { id: 'AI魔改', label: 'AI魔改' },
   { id: '排行榜', label: '排行榜' },
   { id: '专题', label: '专题' },
+] as const;
+
+const HOME_QUICK_CATEGORIES = [
+  { id: '短剧', label: '短剧', hint: '热播全集' },
+  { id: '漫剧', label: '漫剧', hint: '次元剧场' },
+  { id: '黄果原创', label: '原创', hint: '独家自制' },
+  { id: 'AI换脸', label: 'AI换脸', hint: '视觉特效' },
+  { id: 'AI魔改', label: 'AI魔改', hint: '脑洞二创' },
+  { id: '排行榜', label: '排行榜', hint: '口碑飙升' },
+  { id: '专题', label: '专题', hint: '合集精选' },
 ] as const;
 
 const SORT_OPTIONS = [
@@ -106,6 +119,19 @@ export function DiscoverView({
   const [channelHasMore, setChannelHasMore] = useState(false);
   const [isChannelLoading, setIsChannelLoading] = useState(false);
   const [isLoadingMore, setIsLoadingMore] = useState(false);
+
+  // Real Topic Detail pagination
+  const [topicDramas, setTopicDramas] = useState<Drama[]>([]);
+  const [topicDetailMeta, setTopicDetailMeta] = useState<Topic | null>(null);
+  const [topicTotalCount, setTopicTotalCount] = useState<number | undefined>();
+  const [topicPage, setTopicPage] = useState(1);
+  const [topicHasMore, setTopicHasMore] = useState(false);
+  const [isTopicLoading, setIsTopicLoading] = useState(false);
+  const [isTopicLoadingMore, setIsTopicLoadingMore] = useState(false);
+
+  // Real Server Rankings
+  const [remoteRankings, setRemoteRankings] = useState<Drama[]>([]);
+  const [isRankingLoading, setIsRankingLoading] = useState(false);
 
   // Official 9-Category Tags from huangguoai.com
   const [tagCategories, setTagCategories] = useState<OfficialTagCategory[]>(() => OFFICIAL_TAGS_DATA as OfficialTagCategory[]);
@@ -292,6 +318,94 @@ export function DiscoverView({
       });
   };
 
+  // Fetch real topic detail dramas when user drills into a topic
+  useEffect(() => {
+    if (!selectedTopic) {
+      setTopicDramas([]);
+      setTopicDetailMeta(null);
+      setTopicTotalCount(undefined);
+      setTopicPage(1);
+      setTopicHasMore(false);
+      setIsTopicLoading(false);
+      return;
+    }
+
+    let active = true;
+    setIsTopicLoading(true);
+    setTopicDramas([]);
+    setTopicDetailMeta(selectedTopic);
+    setTopicPage(1);
+
+    const slugOrId = selectedTopic.slug || selectedTopic.id;
+    fetchTopicDetail(apiBaseUrl || '', slugOrId, 1, 24)
+      .then((res) => {
+        if (!active || !res) return;
+        setTopicDetailMeta(res.topic);
+        setTopicDramas(res.dramas);
+        setTopicTotalCount(res.total);
+        setTopicPage(res.page);
+        setTopicHasMore(res.hasMore);
+      })
+      .catch((err) => {
+        console.warn('[DiscoverView] Failed to fetch topic detail:', err);
+      })
+      .finally(() => {
+        if (active) setIsTopicLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [apiBaseUrl, selectedTopic]);
+
+  const handleLoadMoreTopic = () => {
+    if (!selectedTopic || isTopicLoadingMore || !topicHasMore) return;
+    setIsTopicLoadingMore(true);
+    const nextPage = topicPage + 1;
+    const slugOrId = selectedTopic.slug || selectedTopic.id;
+
+    fetchTopicDetail(apiBaseUrl || '', slugOrId, nextPage, 24)
+      .then((res) => {
+        if (!res) return;
+        setTopicDramas((prev) => {
+          const seen = new Set(prev.map((d) => d.id));
+          return [...prev, ...res.dramas.filter((d) => !seen.has(d.id))];
+        });
+        setTopicTotalCount(res.total);
+        setTopicPage(nextPage);
+        setTopicHasMore(res.hasMore);
+      })
+      .catch((err) => {
+        console.warn('[DiscoverView] Failed to load more topic dramas:', err);
+      })
+      .finally(() => {
+        setIsTopicLoadingMore(false);
+      });
+  };
+
+  // Fetch real server rankings when ranking tab or API base changes
+  useEffect(() => {
+    let active = true;
+    setIsRankingLoading(true);
+
+    fetchRankings(apiBaseUrl || '', rankingTab, 1, 20)
+      .then((items) => {
+        if (!active) return;
+        setRemoteRankings(items);
+      })
+      .catch((err) => {
+        console.warn('[DiscoverView] Failed to fetch rankings:', err);
+        if (active) setRemoteRankings([]);
+      })
+      .finally(() => {
+        if (active) setIsRankingLoading(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [apiBaseUrl, rankingTab]);
+
   const handleSelectChannel = (channel: string) => {
     setActiveChannel(channel);
     setSelectedTopic(null);
@@ -308,8 +422,9 @@ export function DiscoverView({
 
   const resumeDrama = useMemo(() => {
     if (!latestWatched) return null;
-    const drama = dramas.find((d) => d.id === latestWatched.dramaId);
-    if (!drama) return null;
+    const drama =
+      dramas.find((d) => d.id === latestWatched.dramaId) ??
+      snapshotToDrama(latestWatched);
     const pct = Math.min(
       100,
       Math.round(
@@ -321,9 +436,11 @@ export function DiscoverView({
 
   const filteredDramas = useMemo(() => {
     if (selectedTopic) {
+      if (topicDramas.length > 0) {
+        return topicDramas;
+      }
       const idSet = new Set(selectedTopic.dramaIds);
-      const matched = dramas.filter((d) => idSet.has(d.id));
-      return matched.length > 0 ? matched : dramas;
+      return idSet.size > 0 ? dramas.filter((d) => idSet.has(d.id)) : [];
     }
 
     if (selectedGenre !== '全部') {
@@ -389,9 +506,12 @@ export function DiscoverView({
     }
 
     return dramas;
-  }, [dramas, activeChannel, channelSubFilter, selectedGenre, selectedTopic, tagRemoteDramas, channelRemoteDramas]);
+  }, [dramas, activeChannel, channelSubFilter, selectedGenre, selectedTopic, topicDramas, tagRemoteDramas, channelRemoteDramas]);
 
   const sortedDramas = useMemo(() => {
+    if (selectedTopic) {
+      return filteredDramas;
+    }
     if (channelRemoteDramas.length > 0 && selectedGenre === '全部') {
       return channelRemoteDramas;
     }
@@ -402,25 +522,36 @@ export function DiscoverView({
         : sortMode;
 
     if (effectiveSort === 'hot') {
-      list.sort((a, b) => b.heatScore - a.heatScore);
+      list.sort((a, b) => (b.heatScore ?? 0) - (a.heatScore ?? 0));
     } else if (effectiveSort === 'recommended') {
       list.sort((a, b) => {
         if (a.isFeatured && !b.isFeatured) return -1;
         if (!a.isFeatured && b.isFeatured) return 1;
-        return b.heatScore - a.heatScore;
+        return (b.heatScore ?? 0) - (a.heatScore ?? 0);
       });
     }
     return list;
-  }, [channelRemoteDramas, selectedGenre, filteredDramas, sortMode, activeChannel, channelSubFilter]);
+  }, [selectedTopic, channelRemoteDramas, selectedGenre, filteredDramas, sortMode, activeChannel, channelSubFilter]);
 
   const rankedDramas = useMemo(
-    () => deriveRankings(dramas, rankingTab).slice(0, 10),
-    [dramas, rankingTab]
+    () =>
+      remoteRankings.length > 0
+        ? remoteRankings
+        : deriveRankings(dramas, rankingTab).slice(0, 10),
+    [remoteRankings, dramas, rankingTab]
   );
 
   const homeSections = useMemo(
     () => liveHomeSections || deriveHomeSections(dramas, topics),
     [liveHomeSections, dramas, topics]
+  );
+
+  const homeTopics = useMemo(
+    () =>
+      homeSections.topics && homeSections.topics.length > 0
+        ? homeSections.topics
+        : topics,
+    [homeSections.topics, topics]
   );
 
   if (loading) {
@@ -569,16 +700,17 @@ export function DiscoverView({
 
           <div className="space-y-1.5 max-w-2xl">
             <p className="text-xs text-slate-400">
-              专题合集 <span aria-hidden="true">·</span> {selectedTopic.accentNote}
+              专题合集 <span aria-hidden="true">·</span>{' '}
+              {(topicDetailMeta || selectedTopic).accentNote}
             </p>
             <h1
               className="text-xl sm:text-3xl font-bold tracking-tight text-white"
               style={{ textWrap: 'balance' }}
             >
-              {selectedTopic.title}
+              {(topicDetailMeta || selectedTopic).title}
             </h1>
             <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
-              {selectedTopic.subtitle}
+              {(topicDetailMeta || selectedTopic).subtitle}
             </p>
           </div>
         </section>
@@ -648,8 +780,8 @@ export function DiscoverView({
         </section>
       )}
 
-      {/* Official Popular Tags Row & Filter Bar (huangguoai.com 热门标签完全对齐) */}
-      {!selectedTopic && !isRankingOnlyView && !isTopicsOnlyView && (
+      {/* Official Popular Tags Row & Filter Bar (hidden on Home where it sits cleanly under 最新更新) */}
+      {!selectedTopic && !isRankingOnlyView && !isTopicsOnlyView && !isHomePage && (
         <section aria-label="热门标签与题材筛选" className="space-y-3">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -757,75 +889,165 @@ export function DiscoverView({
           )}
 
           {/* Section Heading & Sort Bar (Rendered when filtering by tag or channel) */}
-          {!isHomePage && (
-            <div className="flex items-center justify-between pt-1">
-              <div className="flex items-center gap-2">
-                <span className="w-1 h-3.5 rounded-full bg-[#ffd21c]" />
-                <h2 className="text-sm sm:text-base font-bold text-white">
-                  {selectedGenre !== '全部'
-                    ? `全部${selectedGenre}短剧 · 共 ${tagTotalCount || sortedDramas.length} 部`
-                    : activeChannel === '短剧'
-                    ? channelSubFilter === 'hot'
-                      ? '当前热播的AI成人短剧'
-                      : channelSubFilter === 'recommended'
-                      ? '精选推荐的AI成人短剧'
-                      : '最新更新的AI成人短剧'
-                    : activeChannel === '漫剧'
-                    ? channelSubFilter === 'hot'
-                      ? '当前热播的AI成人漫剧'
-                      : channelSubFilter === 'recommended'
-                      ? '精选推荐的AI成人漫剧'
-                      : '最新更新的AI成人漫剧'
-                    : activeChannel === '黄果原创'
-                    ? channelSubFilter === 'manju'
-                      ? '黄果独家原创漫剧'
-                      : channelSubFilter === 'duanju'
-                      ? '黄果独家原创短剧'
-                      : '精选独家原创短剧与漫剧'
-                    : '最新更新短剧'}
-                </h2>
-                {isTagLoading || isChannelLoading ? (
-                  <span className="text-xs text-amber-400/80 animate-pulse font-normal">
-                    同步中...
-                  </span>
-                ) : (
-                  <span className="text-xs text-slate-500 font-mono">
-                    共 {selectedGenre !== '全部' ? (tagTotalCount || sortedDramas.length) : (channelTotalCount || sortedDramas.length)} 部
-                  </span>
-                )}
-              </div>
-
-              {/* Compact Sort Segmented Control */}
-              <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#14161D] border border-white/[0.08]">
-                {SORT_OPTIONS.map((opt) => {
-                  const active = sortMode === opt.key;
-                  return (
-                    <button
-                      key={opt.key}
-                      type="button"
-                      onClick={() => setSortMode(opt.key)}
-                      className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                        active
-                          ? 'bg-amber-500 text-[#0B0C10]'
-                          : 'text-slate-400 hover:text-white'
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  );
-                })}
-              </div>
+          <div className="flex items-center justify-between pt-1">
+            <div className="flex items-center gap-2">
+              <span className="w-1 h-3.5 rounded-full bg-[#ffd21c]" />
+              <h2 className="text-sm sm:text-base font-bold text-white">
+                {selectedGenre !== '全部'
+                  ? `全部${selectedGenre}短剧 · 共 ${tagTotalCount || sortedDramas.length} 部`
+                  : activeChannel === '短剧'
+                  ? channelSubFilter === 'hot'
+                    ? '当前热播的AI成人短剧'
+                    : channelSubFilter === 'recommended'
+                    ? '精选推荐的AI成人短剧'
+                    : '最新更新的AI成人短剧'
+                  : activeChannel === '漫剧'
+                  ? channelSubFilter === 'hot'
+                    ? '当前热播的AI成人漫剧'
+                    : channelSubFilter === 'recommended'
+                    ? '精选推荐的AI成人漫剧'
+                    : '最新更新的AI成人漫剧'
+                  : activeChannel === '黄果原创'
+                  ? channelSubFilter === 'manju'
+                    ? '黄果独家原创漫剧'
+                    : channelSubFilter === 'duanju'
+                    ? '黄果独家原创短剧'
+                    : '精选独家原创短剧与漫剧'
+                  : '最新更新短剧'}
+              </h2>
+              {isTagLoading || isChannelLoading ? (
+                <span className="text-xs text-amber-400/80 animate-pulse font-normal">
+                  同步中...
+                </span>
+              ) : (
+                <span className="text-xs text-slate-500 font-mono">
+                  共 {selectedGenre !== '全部' ? (tagTotalCount || sortedDramas.length) : (channelTotalCount || sortedDramas.length)} 部
+                </span>
+              )}
             </div>
-          )}
+
+            {/* Compact Sort Segmented Control */}
+            <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-[#14161D] border border-white/[0.08]">
+              {SORT_OPTIONS.map((opt) => {
+                const active = sortMode === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => setSortMode(opt.key)}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                      active
+                        ? 'bg-amber-500 text-[#0B0C10]'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </section>
       )}
 
       {/* ======================================================== */}
-      {/* Official Homepage Modular Sections (huangguoai.com 对齐) */}
+      {/* Official Homepage Modular Sections (Mobile-first priority: 继续观看 -> 最新更新 -> 分类 -> 原创/精选/热播/专题) */}
       {/* ======================================================== */}
       {isHomePage ? (
-        <div className="space-y-8 pb-4">
-          {/* Section 2: 黄果原创 */}
+        <div className="space-y-7 sm:space-y-8 pb-4">
+          {/* Section 1: 最新更新 (Priority above the fold on mobile Home) */}
+          <section aria-label="最新更新" className="space-y-3">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <span className="w-1 h-4 rounded-full bg-[#ffd21c]" />
+                <h2 className="text-base sm:text-lg font-bold text-white tracking-wide">
+                  最新更新
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  handleSelectChannel('短剧');
+                  setChannelSubFilter('latest');
+                }}
+                className="text-xs text-slate-400 hover:text-[#ffd21c] inline-flex items-center gap-0.5 transition-colors group"
+              >
+                <span>全部上新</span>
+                <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3 sm:gap-4">
+              {homeSections.latest.map((drama) => (
+                <DramaPoster
+                  key={`latest-${drama.id}`}
+                  drama={drama}
+                  badgeType="new"
+                  onSelect={(item) => onPlayDrama(item)}
+                  onSelectTag={(tag) => handleSelectGenre(tag)}
+                />
+              ))}
+            </div>
+          </section>
+
+          {/* Section 2: 分类与热门题材 */}
+          <section aria-label="分类与题材" className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="w-1 h-4 rounded-full bg-[#ffd21c]" />
+                <h2 className="text-base sm:text-lg font-bold text-white tracking-wide">
+                  分类浏览
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowGenreSheet(true);
+                  onPushHistoryLayer?.('genre-sheet');
+                }}
+                className="min-h-[34px] px-3 rounded-xl bg-[#14161D] border border-white/[0.08] text-xs font-medium text-slate-300 hover:text-white inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 active:scale-95"
+              >
+                <SlidersHorizontal className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+                <span>全部分类标签</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2 overflow-x-auto no-scrollbar -mx-3.5 px-3.5 sm:mx-0 sm:px-0">
+              {HOME_QUICK_CATEGORIES.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  onClick={() => handleSelectChannel(cat.id)}
+                  className="min-w-[82px] px-3 py-2 rounded-xl bg-[#14161D] border border-white/[0.08] hover:border-amber-500/40 text-left shrink-0 active:scale-95 transition-all"
+                >
+                  <div className="text-xs font-semibold text-white">{cat.label}</div>
+                  <div className="text-[10px] text-slate-400 mt-0.5">{cat.hint}</div>
+                </button>
+              ))}
+            </div>
+
+            <div className="relative group">
+              <div className="pointer-events-none absolute left-0 top-0 bottom-0 w-4 bg-gradient-to-r from-[#0B0C10] to-transparent z-10" />
+              <div className="pointer-events-none absolute right-0 top-0 bottom-0 w-4 bg-gradient-to-l from-[#0B0C10] to-transparent z-10" />
+              <div
+                ref={tagScrollRef}
+                className="flex items-center gap-2 overflow-x-auto no-scrollbar scroll-smooth -mx-3.5 px-3.5 sm:mx-0 sm:px-0 py-0.5"
+              >
+                {POPULAR_TAGS.map((tag) => (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => handleSelectGenre(tag)}
+                    className="h-8 px-3.5 rounded-full text-xs font-medium whitespace-nowrap shrink-0 transition-all active:scale-95 flex items-center justify-center bg-gradient-to-r from-white/10 to-white/5 border border-white/10 text-white/80 hover:text-white hover:border-white/25 hover:bg-white/15"
+                  >
+                    {tag}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </section>
+
+          {/* Section 3: 黄果原创 */}
           <section aria-label="黄果原创" className="space-y-3.5">
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
@@ -857,7 +1079,7 @@ export function DiscoverView({
             </div>
           </section>
 
-          {/* Section 3: 精选推荐 */}
+          {/* Section 4: 精选推荐 */}
           <section aria-label="精选推荐" className="space-y-3.5">
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2">
@@ -868,7 +1090,10 @@ export function DiscoverView({
               </div>
               <button
                 type="button"
-                onClick={() => setSortMode('recommended')}
+                onClick={() => {
+                  handleSelectChannel('短剧');
+                  setChannelSubFilter('recommended');
+                }}
                 className="text-xs text-slate-400 hover:text-[#ffd21c] inline-flex items-center gap-0.5 transition-colors group"
               >
                 <span>更多推荐</span>
@@ -882,38 +1107,6 @@ export function DiscoverView({
                   key={`featured-${drama.id}`}
                   drama={drama}
                   badgeType="original-hot"
-                  onSelect={(item) => onPlayDrama(item)}
-                  onSelectTag={(tag) => handleSelectGenre(tag)}
-                />
-              ))}
-            </div>
-          </section>
-
-          {/* Section 4: 最近上新 */}
-          <section aria-label="最近上新" className="space-y-3.5">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <span className="w-1 h-4 rounded-full bg-[#ffd21c]" />
-                <h2 className="text-base sm:text-lg font-bold text-white tracking-wide">
-                  最近上新
-                </h2>
-              </div>
-              <button
-                type="button"
-                onClick={() => setSortMode('latest')}
-                className="text-xs text-slate-400 hover:text-[#ffd21c] inline-flex items-center gap-0.5 transition-colors group"
-              >
-                <span>全部上新</span>
-                <ChevronRight className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform" />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3 sm:gap-4">
-              {homeSections.latest.map((drama) => (
-                <DramaPoster
-                  key={`latest-${drama.id}`}
-                  drama={drama}
-                  badgeType="new"
                   onSelect={(item) => onPlayDrama(item)}
                   onSelectTag={(tag) => handleSelectGenre(tag)}
                 />
@@ -954,7 +1147,7 @@ export function DiscoverView({
           </section>
 
           {/* Section 6: 专题推荐 */}
-          {topics.length > 0 && (
+          {homeTopics.length > 0 && (
             <section aria-label="专题推荐" className="space-y-3.5 pt-2">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2">
@@ -974,7 +1167,7 @@ export function DiscoverView({
               </div>
 
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5 sm:gap-5">
-                {topics.slice(0, 3).map((topic, idx) => (
+                {homeTopics.slice(0, 3).map((topic, idx) => (
                   <button
                     key={topic.id}
                     type="button"
@@ -1020,10 +1213,19 @@ export function DiscoverView({
           {/* Drama Poster Grid */}
           {!isRankingOnlyView && !isTopicsOnlyView && (
             <section aria-label="剧集列表" className="space-y-3">
-              {sortedDramas.length === 0 ? (
+              {selectedTopic && isTopicLoading ? (
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3 sm:gap-4">
+                  {Array.from({ length: 6 }).map((_, i) => (
+                    <div key={i} className="space-y-2">
+                      <div className="aspect-[3/4] rounded-2xl bg-[#14161D] animate-pulse" />
+                      <div className="h-4 w-3/4 rounded bg-[#14161D] animate-pulse" />
+                    </div>
+                  ))}
+                </div>
+              ) : sortedDramas.length === 0 ? (
                 <div className="rounded-2xl bg-[#14161D] border border-white/[0.08] py-12 px-6 text-center space-y-3">
                   <p className="text-sm font-medium text-slate-200">
-                    当前筛选条件下暂无剧集
+                    {selectedTopic ? '该专题暂无可播放剧集' : '当前筛选条件下暂无剧集'}
                   </p>
                   <button
                     type="button"
@@ -1049,8 +1251,43 @@ export function DiscoverView({
                 </div>
               )}
 
+              {/* Topic Pagination */}
+              {selectedTopic && !isTopicLoading && (
+                <div className="pt-4 pb-2 flex justify-center">
+                  {topicHasMore ? (
+                    <button
+                      type="button"
+                      onClick={handleLoadMoreTopic}
+                      disabled={isTopicLoadingMore}
+                      className="min-h-[44px] px-6 rounded-2xl bg-[#14161D] border border-white/10 hover:border-[#ffd21c]/50 text-white text-xs font-semibold inline-flex items-center gap-2 active:scale-95 transition-all shadow-lg"
+                    >
+                      {isTopicLoadingMore ? (
+                        <>
+                          <span className="w-3.5 h-3.5 border-2 border-[#ffd21c] border-t-transparent rounded-full animate-spin" />
+                          <span>正在加载更多专题剧集...</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>
+                            加载更多专题剧集 ({topicDramas.length}/
+                            {topicTotalCount || topicDramas.length})
+                          </span>
+                          <ChevronRight className="w-4 h-4 rotate-90 text-[#ffd21c]" />
+                        </>
+                      )}
+                    </button>
+                  ) : (
+                    topicDramas.length > 0 && (
+                      <p className="text-xs text-slate-500 font-mono">
+                        已加载全部 {topicTotalCount || topicDramas.length} 部专题短剧
+                      </p>
+                    )
+                  )}
+                </div>
+              )}
+
               {/* Pagination / Load More Button for Channel (支持全站 1879+ 短剧翻页) */}
-              {activeChannel !== '全部' && !isRankingOnlyView && !isTopicsOnlyView && selectedGenre === '全部' && (
+              {!selectedTopic && activeChannel !== '全部' && !isRankingOnlyView && !isTopicsOnlyView && selectedGenre === '全部' && (
                 <div className="pt-4 pb-2 flex justify-center">
                   {channelHasMore ? (
                     <button
@@ -1086,17 +1323,26 @@ export function DiscoverView({
           {/* Top Rankings Section */}
           {(isRankingOnlyView || (!selectedTopic && !isTopicsOnlyView)) && (
             <section aria-label="热播排行榜" className="space-y-4 pt-2">
-              <div className="flex items-center justify-between gap-3">
-                <h2 className="text-lg sm:text-xl font-bold text-white">热播排行榜</h2>
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2">
+                  <h2 className="text-lg sm:text-xl font-bold text-white">热播排行榜</h2>
+                  {isRankingLoading && (
+                    <span className="text-xs text-amber-400/80 animate-pulse">
+                      更新中...
+                    </span>
+                  )}
+                </div>
 
                 <div
                   role="tablist"
                   aria-label="排行榜分类"
-                  className="inline-flex items-center gap-1 p-1 rounded-xl bg-[#14161D] border border-white/[0.08]"
+                  className="flex items-center gap-1 p-1 rounded-xl bg-[#14161D] border border-white/[0.08] overflow-x-auto no-scrollbar"
                 >
                   {(
                     [
                       { key: 'hot', label: '热播榜' },
+                      { key: 'recommend', label: '推荐榜' },
+                      { key: 'potential', label: '潜力榜' },
                       { key: 'new', label: '新剧榜' },
                       { key: 'comic', label: '漫剧榜' },
                     ] as const
@@ -1122,8 +1368,17 @@ export function DiscoverView({
               <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
                 {(isRankingOnlyView ? rankedDramas : rankedDramas.slice(0, 6)).map(
                   (drama, index) => {
-                    const rankNumber = String(index + 1).padStart(2, '0');
-                    const isTopThree = index < 3;
+                    const rankPos = drama.rank && drama.rank > 0 ? drama.rank : index + 1;
+                    const rankNumber = String(rankPos).padStart(2, '0');
+                    const isTopThree = rankPos <= 3;
+                    const metricText =
+                      drama.metricLabel && typeof drama.metricValue === 'number'
+                        ? `${drama.metricLabel} ${drama.metricValue}`
+                        : drama.playCountLabel && drama.playCountLabel !== '热播中'
+                          ? drama.playCountLabel
+                          : typeof drama.heatScore === 'number' && drama.heatScore > 0
+                            ? String(drama.heatScore)
+                            : undefined;
                     return (
                       <button
                         key={drama.id}
@@ -1159,11 +1414,21 @@ export function DiscoverView({
                             {drama.tagline}
                           </p>
                           <div className="flex items-center gap-1.5 text-xs text-slate-400 font-mono tabular-nums">
-                            <span className="inline-flex items-center gap-0.5 text-amber-300">
-                              <Flame className="w-3 h-3" aria-hidden="true" />
-                              {drama.heatScore}
-                            </span>
-                            <span aria-hidden="true">·</span>
+                            {metricText && (
+                              <>
+                                <span className="inline-flex items-center gap-0.5 text-amber-300">
+                                  <Flame className="w-3 h-3" aria-hidden="true" />
+                                  {metricText}
+                                </span>
+                                <span aria-hidden="true">·</span>
+                              </>
+                            )}
+                            {typeof drama.rating === 'number' && drama.rating > 0 && (
+                              <>
+                                <span className="text-amber-400">{drama.rating.toFixed(1)}分</span>
+                                <span aria-hidden="true">·</span>
+                              </>
+                            )}
                             <span>{drama.category}</span>
                             <span aria-hidden="true">·</span>
                             <span>

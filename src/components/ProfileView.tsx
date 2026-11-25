@@ -1,6 +1,7 @@
-import { FormEvent, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App as CapApp } from '@capacitor/app';
 import {
+  AlertCircle,
   Bookmark,
   CheckCircle2,
   ChevronDown,
@@ -8,10 +9,13 @@ import {
   Clock,
   Copy,
   Database,
+  Download,
   ExternalLink,
   Globe,
+  Loader2,
   Play,
   PlugZap,
+  RefreshCw,
   Server,
   ShieldCheck,
   Trash2,
@@ -19,10 +23,13 @@ import {
   XCircle,
   Zap,
 } from 'lucide-react';
+import { snapshotToDrama } from '../hooks/useUserLibrary';
 import {
+  fetchLatestVersionInfo,
   isValidHttpUrl,
   normalizeBaseUrl,
   testCustomApiEndpoint,
+  type VersionCheckResult,
 } from '../services/dramaApi';
 import {
   DEFAULT_SPEED_LINES,
@@ -30,18 +37,25 @@ import {
   OFFICIAL_SUPPORT_EMAIL,
   PUBLISH_PAGE_URL,
 } from '../services/publishLines';
-import type { ApiConfig, Drama, WatchHistoryEntry } from '../types/drama';
+import type {
+  ApiConfig,
+  Drama,
+  FavoriteDramaEntry,
+  WatchHistoryEntry,
+} from '../types/drama';
 import { DramaCoverImage, DramaPoster } from './DramaPoster';
 
 interface ProfileViewProps {
   dramas: Drama[];
   followedIds: string[];
+  followedItems?: Record<string, FavoriteDramaEntry>;
   watchHistory: WatchHistoryEntry[];
   apiConfig: ApiConfig;
   activeDataSource: 'demo' | 'custom';
   currentLineLabel?: string;
   onPlayDrama: (drama: Drama, episodeNumber?: number, resumeSeconds?: number) => void;
   onToggleFollow: (dramaId: string) => void;
+  onEnsureDramaDetail?: (dramaId: string) => void;
   onRemoveHistoryItem: (dramaId: string) => void;
   onClearHistory: () => void;
   onUpdateApiConfig: (patch: Partial<ApiConfig>) => void;
@@ -81,12 +95,14 @@ function formatRelativeTime(timestamp: number): string {
 export function ProfileView({
   dramas,
   followedIds,
+  followedItems,
   watchHistory,
   apiConfig,
   activeDataSource,
   currentLineLabel,
   onPlayDrama,
   onToggleFollow,
+  onEnsureDramaDetail,
   onRemoveHistoryItem,
   onClearHistory,
   onUpdateApiConfig,
@@ -98,20 +114,68 @@ export function ProfileView({
   const [testing, setTesting] = useState(false);
   const [showDevDocs, setShowDevDocs] = useState(false);
   const [appVersion, setAppVersion] = useState('2.5.0');
+  const [versionReady, setVersionReady] = useState(false);
+  const [versionChecking, setVersionChecking] = useState(false);
+  const [versionResult, setVersionResult] = useState<VersionCheckResult | null>(null);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
+  const backfilledIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
+    setApiInput(apiConfig.baseUrl);
+  }, [apiConfig.baseUrl]);
+
+  useEffect(() => {
+    let active = true;
     CapApp.getInfo()
       .then((info) => {
-        if (info?.version) {
+        if (active && info?.version) {
           setAppVersion(info.version);
         }
       })
-      .catch(() => null);
+      .catch(() => null)
+      .finally(() => {
+        if (active) setVersionReady(true);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
+
+  const runVersionCheck = useCallback(
+    async (forceRefresh = false) => {
+      setVersionChecking(true);
+      const res = await fetchLatestVersionInfo(appVersion, { forceRefresh });
+      setVersionResult(res);
+      setVersionChecking(false);
+      if (forceRefresh) {
+        if (!res.ok) {
+          onNotify(res.error || '检查更新失败，请稍后重试');
+        } else if (res.hasUpdate) {
+          onNotify(`发现新版本 v${res.latestVersion}`);
+        } else {
+          onNotify(`当前 v${appVersion} 已是最新版本`);
+        }
+      }
+    },
+    [appVersion, onNotify]
+  );
+
+  useEffect(() => {
+    if (!versionReady) return;
+    let active = true;
+    setVersionChecking(true);
+    fetchLatestVersionInfo(appVersion).then((res) => {
+      if (!active) return;
+      setVersionResult(res);
+      setVersionChecking(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, [appVersion, versionReady]);
 
   const dramaMap = useMemo(
     () => new Map(dramas.map((d) => [d.id, d])),
@@ -120,24 +184,68 @@ export function ProfileView({
 
   const historyRows = useMemo(
     () =>
-      watchHistory
-        .map((entry) => ({
+      watchHistory.map((entry) => {
+        const existing = dramaMap.get(entry.dramaId);
+        const drama = existing ?? snapshotToDrama(entry);
+        return {
           entry,
-          drama: dramaMap.get(entry.dramaId),
-        }))
-        .filter((row): row is { entry: WatchHistoryEntry; drama: Drama } =>
-          Boolean(row.drama)
-        ),
+          drama,
+          needsDetail: !existing || !existing.detailLoaded,
+        };
+      }),
     [dramaMap, watchHistory]
   );
 
-  const followedDramas = useMemo(
+  const followedDramaItems = useMemo(
     () =>
-      followedIds
-        .map((id) => dramaMap.get(id))
-        .filter((item): item is Drama => Boolean(item)),
-    [dramaMap, followedIds]
+      followedIds.map((id) => {
+        const existing = dramaMap.get(id);
+        if (existing) {
+          return { drama: existing, needsDetail: !existing.detailLoaded };
+        }
+        const snap = followedItems?.[id];
+        if (snap) {
+          return { drama: snapshotToDrama(snap), needsDetail: true };
+        }
+        const hist = watchHistory.find((h) => h.dramaId === id);
+        if (hist) {
+          return { drama: snapshotToDrama(hist), needsDetail: true };
+        }
+        return {
+          drama: snapshotToDrama({ id, title: `短剧 ${id}`, posterUrl: '' }),
+          needsDetail: true,
+        };
+      }),
+    [dramaMap, followedIds, followedItems, watchHistory]
   );
+
+  const followedDramas = useMemo(
+    () => followedDramaItems.map((item) => item.drama),
+    [followedDramaItems]
+  );
+
+  useEffect(() => {
+    if (!onEnsureDramaDetail) return;
+    const missingIds = new Set<string>();
+    for (const row of historyRows) {
+      if (row.needsDetail && !backfilledIdsRef.current.has(row.drama.id)) {
+        missingIds.add(row.drama.id);
+      }
+    }
+    for (const item of followedDramaItems) {
+      if (item.needsDetail && !backfilledIdsRef.current.has(item.drama.id)) {
+        missingIds.add(item.drama.id);
+      }
+    }
+    if (missingIds.size === 0) return;
+
+    Array.from(missingIds)
+      .slice(0, 10)
+      .forEach((id) => {
+        backfilledIdsRef.current.add(id);
+        onEnsureDramaDetail(id);
+      });
+  }, [followedDramaItems, historyRows, onEnsureDramaDetail]);
 
   const handleTestAndSave = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -224,37 +332,13 @@ export function ProfileView({
                 : 'text-slate-300 hover:text-white'
             }`}
           >
-            线路与片源
+            设置与线路
           </button>
         </div>
       </div>
 
       {section === 'library' ? (
         <div className="space-y-7">
-          {/* Quick Line Status Row */}
-          {onOpenLineSelector && (
-            <button
-              type="button"
-              onClick={onOpenLineSelector}
-              className="w-full text-left rounded-2xl bg-[#14161D] border border-white/[0.08] hover:border-amber-500/40 px-4 py-3.5 flex items-center justify-between gap-3 active:scale-[0.99] transition-all"
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <span className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
-                  <Wifi className="w-4 h-4" aria-hidden="true" />
-                </span>
-                <div className="min-w-0">
-                  <p className="text-sm font-semibold text-white truncate">
-                    当前线路：{currentLineLabel || '默认线路'}
-                  </p>
-                  <p className="text-xs text-slate-400 truncate">
-                    播放卡顿或加载慢？点击一键测速并切换最快线路
-                  </p>
-                </div>
-              </div>
-              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
-            </button>
-          )}
-
           {/* Continue Watching */}
           <section className="space-y-3">
             <div className="flex items-center justify-between">
@@ -394,6 +478,30 @@ export function ProfileView({
         </div>
       ) : (
         <div className="space-y-5">
+          {/* Current Line Status Card (inside Settings & Lines) */}
+          {onOpenLineSelector && (
+            <button
+              type="button"
+              onClick={onOpenLineSelector}
+              className="w-full text-left rounded-2xl bg-[#14161D] border border-white/[0.08] hover:border-amber-500/40 px-4 py-3.5 flex items-center justify-between gap-3 active:scale-[0.99] transition-all"
+            >
+              <div className="flex items-center gap-3 min-w-0">
+                <span className="w-9 h-9 rounded-xl bg-amber-500/15 text-amber-400 flex items-center justify-center shrink-0">
+                  <Wifi className="w-4 h-4" aria-hidden="true" />
+                </span>
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-white truncate">
+                    当前线路：{currentLineLabel || '默认线路'}
+                  </p>
+                  <p className="text-xs text-slate-400 truncate">
+                    播放卡顿或加载慢？点击打开测速面板并切换最快线路
+                  </p>
+                </div>
+              </div>
+              <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" aria-hidden="true" />
+            </button>
+          )}
+
           {/* Quick Line Selector Card */}
           <div className="rounded-2xl bg-[#14161D] border border-white/[0.08] p-4 sm:p-6 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -635,28 +743,110 @@ export function ProfileView({
           </div>
         </div>
       )}
-      {/* App Version Info Footer */}
-      <div className="rounded-2xl bg-[#14161D] border border-white/[0.08] p-4 sm:p-5 flex items-center justify-between gap-3 text-xs text-slate-400">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 font-bold text-sm">
-            HG
-          </div>
-          <div>
-            <div className="font-semibold text-white text-sm">黄果短剧</div>
-            <div className="text-[11px] text-slate-500 font-mono">
-              Android 原生客户端 · Media3 双核交叉池 0ms 秒开
+      {/* App Version & Real Update Check Footer */}
+      <div className="rounded-2xl bg-[#14161D] border border-white/[0.08] p-4 sm:p-5 space-y-3 text-xs text-slate-400">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 font-bold text-sm shrink-0">
+              HG
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="font-semibold text-white text-sm">黄果短剧</span>
+                <span className="inline-block px-2 py-0.5 rounded-full bg-white/[0.06] border border-white/10 text-amber-400 font-mono font-semibold text-[11px]">
+                  v{appVersion}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-500 font-mono truncate">
+                Android 原生客户端 · Media3 双核交叉池
+              </div>
             </div>
           </div>
+
+          <button
+            type="button"
+            onClick={() => runVersionCheck(true)}
+            disabled={versionChecking}
+            className="min-h-[36px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] disabled:opacity-60 text-slate-200 text-xs font-medium inline-flex items-center gap-1.5 shrink-0 transition-colors active:scale-95"
+          >
+            {versionChecking ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400" aria-hidden="true" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
+            )}
+            <span>{versionChecking ? '检查中...' : '检查更新'}</span>
+          </button>
         </div>
-        <div className="text-right">
-          <span className="inline-block px-3 py-1 rounded-full bg-white/[0.06] border border-white/10 text-amber-400 font-mono font-semibold text-xs">
-            v{appVersion}
-          </span>
-          <div className="text-[10px] text-emerald-400 mt-1 flex items-center justify-end gap-1">
-            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 inline-block animate-pulse" />
-            <span>已是最新版本</span>
+
+        {/* Real Version Check Result */}
+        {versionChecking && !versionResult ? (
+          <div className="rounded-xl bg-[#0B0C10] border border-white/[0.06] px-3.5 py-2.5 flex items-center gap-2 text-xs text-slate-300">
+            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400 shrink-0" aria-hidden="true" />
+            <span>正在检查最新发布版本...</span>
           </div>
-        </div>
+        ) : versionResult?.ok && versionResult.hasUpdate ? (
+          <div className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+            <div className="space-y-0.5 min-w-0">
+              <div className="text-xs font-semibold text-amber-300 flex items-center gap-1.5">
+                <Download className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>
+                  发现新版本 {versionResult.releaseName || `v${versionResult.latestVersion}`}
+                </span>
+              </div>
+              {versionResult.releaseNotes && (
+                <p className="text-[11px] text-slate-300 line-clamp-2">
+                  {versionResult.releaseNotes}
+                </p>
+              )}
+            </div>
+            {(versionResult.downloadUrl || versionResult.releaseUrl) && (
+              <a
+                href={versionResult.downloadUrl || versionResult.releaseUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="min-h-[36px] px-3.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B0C10] text-xs font-semibold inline-flex items-center justify-center gap-1.5 shrink-0 transition-colors"
+              >
+                <span>下载更新</span>
+                <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+              </a>
+            )}
+          </div>
+        ) : versionResult?.ok ? (
+          <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/20 px-3.5 py-2 flex items-center justify-between gap-2 text-[11px] text-emerald-300">
+            <span className="inline-flex items-center gap-1.5">
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                已是最新版本
+                {versionResult.latestVersion ? ` (线上最新 v${versionResult.latestVersion})` : ''}
+              </span>
+            </span>
+            {versionResult.releaseUrl && (
+              <a
+                href={versionResult.releaseUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="text-slate-400 hover:text-amber-300 inline-flex items-center gap-1 transition-colors"
+              >
+                <span>发布页</span>
+                <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              </a>
+            )}
+          </div>
+        ) : versionResult && !versionResult.ok ? (
+          <div className="rounded-xl bg-white/[0.04] border border-white/[0.08] px-3.5 py-2 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+            <span className="inline-flex items-center gap-1.5 min-w-0">
+              <AlertCircle className="w-3.5 h-3.5 text-amber-400 shrink-0" aria-hidden="true" />
+              <span className="truncate">{versionResult.error || '暂时无法检查更新'}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => runVersionCheck(true)}
+              className="text-amber-400 hover:text-amber-300 font-medium shrink-0"
+            >
+              重试
+            </button>
+          </div>
+        ) : null}
       </div>
     </div>
   );

@@ -10,6 +10,8 @@ export interface InitPlayerOptions {
 
 export interface PlaybackStateEvent {
   state: 'idle' | 'buffering' | 'ready' | 'ended';
+  slot?: number;
+  reason?: string;
 }
 
 export interface IsPlayingEvent {
@@ -20,6 +22,7 @@ export interface TimeUpdateEvent {
   currentTime: number;
   duration: number;
   bufferedPosition: number;
+  activeSlot?: number;
 }
 
 export interface VideoSizeEvent {
@@ -30,6 +33,25 @@ export interface VideoSizeEvent {
 export interface PlayerErrorEvent {
   message: string;
   errorCode: number;
+  errorCodeName?: string;
+  httpStatus?: number;
+  isAuthOrExpired?: boolean;
+  errorType?: 'http' | 'network' | 'source' | 'decode' | 'unknown';
+  hint?: 'token_expired' | 'http_error' | 'network_error' | 'source_error' | string;
+}
+
+export interface PlayerLifecycleEvent {
+  state:
+    | 'paused'
+    | 'stopped'
+    | 'resumed'
+    | 'audioFocusLoss'
+    | 'audioFocusLossTransient'
+    | 'audioFocusGain';
+  wasPlaying?: boolean;
+  pausedByLifecycle?: boolean;
+  paused?: boolean;
+  resumed?: boolean;
 }
 
 export interface NextPreparedEvent {
@@ -82,6 +104,11 @@ export interface Media3PlayerPlugin {
   addListener(
     eventName: 'nextPrepared',
     listenerFunc: (event: NextPreparedEvent) => void
+  ): Promise<PluginListenerHandle>;
+
+  addListener(
+    eventName: 'lifecycle',
+    listenerFunc: (event: PlayerLifecycleEvent) => void
   ): Promise<PluginListenerHandle>;
 
   removeAllListeners(): Promise<void>;

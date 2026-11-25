@@ -1,30 +1,21 @@
-import Hls from 'hls.js';
 import {
-  memo,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent as ReactKeyboardEvent,
   type MutableRefObject,
-  type PointerEvent as ReactPointerEvent,
-  type TouchEvent,
 } from 'react';
 import {
   ArrowLeft,
   Bookmark,
   BookmarkCheck,
-  Captions,
   ChevronDown,
   ChevronRight,
   ChevronUp,
   Eye,
   EyeOff,
-  Film,
-  Gauge,
   Heart,
-  Layers,
   ListVideo,
   Loader2,
   Maximize,
@@ -32,33 +23,48 @@ import {
   MoreHorizontal,
   Pause,
   Play,
-  Ratio,
-  RefreshCw,
-  RotateCw,
   Share2,
   Smartphone,
   Volume2,
   VolumeX,
-  Wifi,
-  X,
 } from 'lucide-react';
-import { EqualizerBars } from './player/EqualizerBars';
-import { FloatingHearts, type HeartBubble } from './player/FloatingHearts';
+import { Capacitor } from '@capacitor/core';
+import { FloatingHearts } from './player/FloatingHearts';
 import {
   SpeedBoostHUD,
   VerticalSliderHUD,
   SeekHUD,
   SwipePeekIndicator,
 } from './player/PlayerHUDs';
+import { PlayerProgressOverlay } from './player/PlayerProgressOverlay';
+import { EpisodeSelectorGrid } from './player/EpisodeSelectorGrid';
+import { StreamErrorOverlay } from './player/StreamErrorOverlay';
+import { PlayerMoreSheet } from './player/PlayerMoreSheet';
+import {
+  PLAYBACK_RATES,
+  formatLikes,
+  isAuthOrExpiredMessage,
+  type FitMode,
+  type StreamErrorInfo,
+} from './player/playerTypes';
+import { useNativeMedia3Player } from './player/useNativeMedia3Player';
+import {
+  useHlsWebPlayer,
+  useWebBackgroundLifecycle,
+} from './player/useHlsWebPlayer';
+import { usePlayerGestures } from './player/usePlayerGestures';
 import { episodeLikeKey } from '../hooks/useUserLibrary';
-import { cleanCoverUrl, fetchEpisodePlayback } from '../services/dramaApi';
+import {
+  cleanCoverUrl,
+  fetchEpisodePlayback,
+  type EpisodePlaybackInfo,
+} from '../services/dramaApi';
 import { decryptCoverImage, getCachedDecryptedUrl } from '../services/imageDecryptor';
 import {
   cancelPendingPreloads,
   isEpisodeWarmed,
   preloadNextEpisode,
 } from '../services/preloadManager';
-import { Capacitor } from '@capacitor/core';
 import Media3Player, { isNativeMedia3Available } from '../plugins/media3Player';
 import type {
   CdnAuthConfig,
@@ -66,374 +72,31 @@ import type {
   Episode,
   PlaybackRate,
   QualityPreference,
-  SubtitleCue,
 } from '../types/drama';
 
-const PLAYBACK_RATES: PlaybackRate[] = [0.75, 1, 1.25, 1.5, 2];
-const QUALITY_OPTIONS: { value: QualityPreference; label: string }[] = [
-  { value: 'auto', label: '自动' },
-  { value: '1080p', label: '1080P' },
-  { value: '720p', label: '720P' },
-  { value: '480p', label: '480P' },
-];
-
-type FitMode = 'auto' | 'contain' | 'cover';
-
-function formatTime(seconds: number): string {
-  const safe = Math.max(0, Math.floor(seconds));
-  const m = Math.floor(safe / 60);
-  const s = safe % 60;
-  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+interface ResolvedStreamEntry {
+  streamUrl: string;
+  cdn?: CdnAuthConfig;
+  apiBaseUrl?: string;
+  fetchedAt: number;
 }
 
-function formatLikes(count: number): string {
-  if (count >= 10000) {
-    return `${(count / 10000).toFixed(1)}万`;
-  }
-  return String(count);
+interface FetchRequestState {
+  key: string;
+  forceRefresh: boolean;
+  nonce: number;
+  manual: boolean;
+  failedUrl?: string;
 }
 
-interface ProgressOverlayProps {
-  currentTime: number;
-  duration: number;
-  bufferedRatio: number;
-  subtitlesEnabled: boolean;
-  subtitles: SubtitleCue[];
-  isPlaying: boolean;
-  onSeek: (seconds: number) => void;
-  showControls: boolean;
-  compactPortrait?: boolean;
-  isRotated90?: boolean;
-}
+type FetchEpisodePlaybackWithOptions = (
+  baseUrl: string,
+  dramaId: string,
+  episodeNumber: number,
+  options?: { forceRefresh?: boolean }
+) => Promise<EpisodePlaybackInfo | undefined>;
 
-const PlayerProgressOverlay = memo(function PlayerProgressOverlay({
-  currentTime,
-  duration,
-  bufferedRatio,
-  subtitlesEnabled,
-  subtitles,
-  isPlaying,
-  onSeek,
-  showControls,
-  compactPortrait = false,
-  isRotated90 = false,
-}: ProgressOverlayProps) {
-  const [scrubbingTime, setScrubbingTime] = useState<number | null>(null);
-  const trackRef = useRef<HTMLDivElement>(null);
-  const isDraggingRef = useRef(false);
-  const activePointerIdRef = useRef<number | null>(null);
-  const latestScrubTimeRef = useRef<number | null>(null);
-
-  const activeSubtitle = useMemo(() => {
-    if (!subtitlesEnabled || subtitles.length === 0) return '';
-    const cue = subtitles.find(
-      (item) => currentTime >= item.start && currentTime <= item.end
-    );
-    return cue?.text ?? '';
-  }, [subtitlesEnabled, subtitles, currentTime]);
-
-  const resolveTimeFromPoint = useCallback(
-    (clientX: number, clientY: number) => {
-      const track = trackRef.current;
-      if (!track || duration <= 0) return currentTime;
-      const rect = track.getBoundingClientRect();
-      // When inside a clockwise 90deg CSS-rotated stage, visual left->right maps to physical top->bottom
-      const ratio = isRotated90
-        ? rect.height > 0
-          ? (clientY - rect.top) / rect.height
-          : 0
-        : rect.width > 0
-          ? (clientX - rect.left) / rect.width
-          : 0;
-      const clamped = Math.max(0, Math.min(1, ratio));
-      return clamped * duration;
-    },
-    [currentTime, duration, isRotated90]
-  );
-
-  const handleTrackPointerDown = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      e.stopPropagation();
-      e.currentTarget.setPointerCapture?.(e.pointerId);
-      isDraggingRef.current = true;
-      activePointerIdRef.current = e.pointerId;
-      const next = resolveTimeFromPoint(e.clientX, e.clientY);
-      latestScrubTimeRef.current = next;
-      setScrubbingTime(next);
-    },
-    [resolveTimeFromPoint]
-  );
-
-  const handleTrackPointerMove = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (!isDraggingRef.current || activePointerIdRef.current !== e.pointerId) return;
-      e.stopPropagation();
-      const next = resolveTimeFromPoint(e.clientX, e.clientY);
-      latestScrubTimeRef.current = next;
-      setScrubbingTime(next);
-    },
-    [resolveTimeFromPoint]
-  );
-
-  const handleTrackPointerEnd = useCallback(
-    (e: ReactPointerEvent<HTMLDivElement>) => {
-      if (!isDraggingRef.current || activePointerIdRef.current !== e.pointerId) return;
-      e.stopPropagation();
-      isDraggingRef.current = false;
-      activePointerIdRef.current = null;
-      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-      const finalTime =
-        latestScrubTimeRef.current ?? resolveTimeFromPoint(e.clientX, e.clientY);
-      latestScrubTimeRef.current = null;
-      setScrubbingTime(null);
-      onSeek(finalTime);
-    },
-    [onSeek, resolveTimeFromPoint]
-  );
-
-  const handleTrackKeyDown = useCallback(
-    (e: ReactKeyboardEvent<HTMLDivElement>) => {
-      if (duration <= 0) return;
-      if (e.key === 'ArrowRight' || e.key === 'ArrowUp') {
-        e.preventDefault();
-        onSeek(Math.min(duration, currentTime + 5));
-      } else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') {
-        e.preventDefault();
-        onSeek(Math.max(0, currentTime - 5));
-      } else if (e.key === 'Home') {
-        e.preventDefault();
-        onSeek(0);
-      } else if (e.key === 'End') {
-        e.preventDefault();
-        onSeek(duration);
-      }
-    },
-    [currentTime, duration, onSeek]
-  );
-
-  const displayTime = scrubbingTime ?? currentTime;
-  const progressPercent =
-    duration > 0 ? Math.min(100, (displayTime / duration) * 100) : 0;
-  const bufferedPercent = Math.min(
-    100,
-    Math.max(progressPercent, bufferedRatio * 100)
-  );
-  const isExpanded = scrubbingTime !== null || !isPlaying || !compactPortrait;
-
-  return (
-    <div className="space-y-2" data-no-gesture="true">
-      {activeSubtitle && (
-        <div className="px-2 text-center pointer-events-none">
-          <p className="inline-block max-w-[92%] px-3 py-1 rounded-xl bg-black/70 backdrop-blur-sm text-sm font-medium text-white leading-snug">
-            {activeSubtitle}
-          </p>
-        </div>
-      )}
-
-      {scrubbingTime !== null && (
-        <div className="flex justify-center pointer-events-none">
-          <div className="px-3 py-1 rounded-full bg-black/80 border border-white/15 text-xs font-mono tabular-nums text-white">
-            <span className="text-amber-400 font-semibold">
-              {formatTime(scrubbingTime)}
-            </span>
-            <span className="text-slate-500 mx-1">/</span>
-            <span className="text-slate-300">{formatTime(duration)}</span>
-          </div>
-        </div>
-      )}
-
-      <div
-        className={`transition-opacity duration-200 ${
-          showControls ? 'opacity-100' : 'opacity-0 pointer-events-none'
-        }`}
-      >
-        {/* 40px expanded touch hitbox with rotated-axis coordinate awareness */}
-        <div
-          ref={trackRef}
-          role="slider"
-          tabIndex={0}
-          aria-label="播放进度"
-          aria-valuemin={0}
-          aria-valuemax={Math.round(Math.max(duration, 1))}
-          aria-valuenow={Math.round(displayTime)}
-          aria-valuetext={`${formatTime(displayTime)} / ${formatTime(duration)}`}
-          onPointerDown={handleTrackPointerDown}
-          onPointerMove={handleTrackPointerMove}
-          onPointerUp={handleTrackPointerEnd}
-          onPointerCancel={handleTrackPointerEnd}
-          onTouchStart={(e) => e.stopPropagation()}
-          onTouchMove={(e) => e.stopPropagation()}
-          onTouchEnd={(e) => e.stopPropagation()}
-          onKeyDown={handleTrackKeyDown}
-          className="relative h-10 flex items-center cursor-pointer touch-none select-none focus:outline-none focus-visible:ring-2 focus-visible:ring-amber-400/70 rounded-lg"
-        >
-          <div
-            className={`w-full rounded-full bg-white/25 overflow-hidden transition-all duration-150 pointer-events-none ${
-              isExpanded ? 'h-1.5' : 'h-[3px]'
-            }`}
-          >
-            <div
-              className="h-full bg-white/35 transition-[width] duration-200"
-              style={{ width: `${bufferedPercent}%` }}
-            />
-          </div>
-          <div
-            className={`absolute left-0 rounded-full bg-amber-400 pointer-events-none transition-all duration-75 ${
-              isExpanded ? 'h-1.5' : 'h-[3px]'
-            }`}
-            style={{ width: `${progressPercent}%` }}
-          />
-          {isExpanded && (
-            <div
-              className="absolute w-3.5 h-3.5 rounded-full bg-white shadow-md border-2 border-amber-400 pointer-events-none -translate-x-1/2"
-              style={{ left: `${progressPercent}%` }}
-            />
-          )}
-        </div>
-
-        {isExpanded && (
-          <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-300/90 -mt-1.5">
-            <span>{formatTime(displayTime)}</span>
-            <span>{formatTime(duration)}</span>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-});
-
-interface EpisodePanelProps {
-  drama: Drama;
-  currentEpisodeNumber: number;
-  watchedMaxEpisode: number;
-  onSelectEpisode: (epNum: number) => void;
-  onClose?: () => void;
-  onSelectTag?: (tag: string) => void;
-}
-
-const EpisodeSelectorGrid = memo(function EpisodeSelectorGrid({
-  drama,
-  currentEpisodeNumber,
-  watchedMaxEpisode,
-  onSelectEpisode,
-  onClose,
-}: EpisodePanelProps) {
-  const chunkSize = 30;
-  const totalChunks = Math.ceil(drama.episodes.length / chunkSize);
-  const initialChunk = Math.floor((currentEpisodeNumber - 1) / chunkSize);
-  const [chunkIndex, setChunkIndex] = useState(initialChunk);
-  const activeItemRef = useRef<HTMLButtonElement>(null);
-
-  useEffect(() => {
-    setChunkIndex(Math.floor((currentEpisodeNumber - 1) / chunkSize));
-  }, [drama.id, currentEpisodeNumber]);
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      activeItemRef.current?.scrollIntoView({
-        behavior: 'smooth',
-        block: 'nearest',
-        inline: 'center',
-      });
-    }, 150);
-    return () => window.clearTimeout(timer);
-  }, [currentEpisodeNumber, chunkIndex]);
-
-  const visibleEpisodes = useMemo(() => {
-    const start = chunkIndex * chunkSize;
-    return drama.episodes.slice(start, start + chunkSize);
-  }, [drama.episodes, chunkIndex]);
-
-  return (
-    <div className="flex flex-col h-full">
-      <div className="flex items-center justify-between gap-3 pb-3.5 border-b border-white/[0.08]">
-        <div className="min-w-0">
-          <h3 className="text-base font-bold text-white truncate">
-            {drama.title}
-          </h3>
-          <p className="text-xs text-slate-400 mt-0.5 tabular-nums">
-            {drama.status === '已完结'
-              ? `全 ${drama.totalEpisodes} 集`
-              : `更至 ${drama.updatedEpisodes} / ${drama.totalEpisodes} 集`}{' '}
-            <span aria-hidden="true">·</span> {drama.category}
-          </p>
-        </div>
-        {onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="关闭选集"
-            className="min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center rounded-xl text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
-          >
-            <X className="w-5 h-5" aria-hidden="true" />
-          </button>
-        )}
-      </div>
-
-      {totalChunks > 1 && (
-        <div className="flex items-center gap-2 py-3 overflow-x-auto no-scrollbar">
-          {Array.from({ length: totalChunks }).map((_, idx) => {
-            const start = idx * chunkSize + 1;
-            const end = Math.min((idx + 1) * chunkSize, drama.episodes.length);
-            const active = chunkIndex === idx;
-            return (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => setChunkIndex(idx)}
-                className={`min-h-[36px] px-3.5 rounded-xl text-xs font-mono tabular-nums transition-colors whitespace-nowrap shrink-0 border ${
-                  active
-                    ? 'bg-amber-500 text-[#0B0C10] border-amber-400 font-bold'
-                    : 'bg-white/[0.06] text-slate-300 border-transparent hover:text-white hover:bg-white/10'
-                }`}
-              >
-                {start}-{end}
-              </button>
-            );
-          })}
-        </div>
-      )}
-
-      <div className="grid grid-cols-5 gap-2.5 py-3 overflow-y-auto no-scrollbar">
-        {visibleEpisodes.map((ep) => {
-          const isCurrent = ep.number === currentEpisodeNumber;
-          const isWatched = ep.number < watchedMaxEpisode && !isCurrent;
-          return (
-            <button
-              key={ep.number}
-              ref={isCurrent ? activeItemRef : undefined}
-              type="button"
-              onClick={() => {
-                onSelectEpisode(ep.number);
-                onClose?.();
-              }}
-              className={`min-h-[48px] rounded-xl font-mono text-sm tabular-nums transition-all flex flex-col items-center justify-center relative border active:scale-95 ${
-                isCurrent
-                  ? 'bg-amber-500 text-[#0B0C10] border-amber-300 font-bold'
-                  : isWatched
-                    ? 'bg-white/[0.04] text-slate-400 border-white/[0.06] hover:border-amber-500/40 hover:text-white'
-                    : 'bg-[#1D202A] text-slate-100 border-white/[0.08] hover:border-amber-500/50 hover:text-amber-300'
-              }`}
-            >
-              <span>{ep.number}</span>
-              {isCurrent && (
-                <EqualizerBars
-                  active={true}
-                  colorClass="bg-[#0B0C10]"
-                  className="mt-0.5 scale-90"
-                />
-              )}
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
-});
-
-interface TheaterPlayerProps {
+export interface TheaterPlayerProps {
   dramas: Drama[];
   drama: Drama;
   episodeNumber: number;
@@ -500,17 +163,70 @@ export function TheaterPlayer({
     [drama, episode.number]
   );
 
-  const [resolvedHlsUrl, setResolvedHlsUrl] = useState<string | undefined>(episode.hlsUrl);
-  const [resolvedCdn, setResolvedCdn] = useState<CdnAuthConfig | undefined>(episode.cdn);
+  const episodeKey = `${drama.id}:${episode.number}`;
+
+  // Fresh fetched URL override map keyed by `${drama.id}:${episode.number}` (never mutates prop `episode.hlsUrl`)
+  const [streamOverrides, setStreamOverrides] = useState<
+    Record<string, ResolvedStreamEntry>
+  >({});
+  const invalidatedUrlsRef = useRef<Set<string>>(new Set());
+  const autoRefreshCountRef = useRef<Record<string, number>>({});
+  const [fetchRequest, setFetchRequest] = useState<FetchRequestState>({
+    key: episodeKey,
+    forceRefresh: false,
+    nonce: 0,
+    manual: false,
+  });
+  const [playerReloadToken, setPlayerReloadToken] = useState(0);
+  const [isRetryingStream, setIsRetryingStream] = useState(false);
   const [useFallbackPlayback, setUseFallbackPlayback] = useState(false);
 
   useEffect(() => {
     setUseFallbackPlayback(false);
-  }, [drama.id, episode.number]);
+    autoRefreshCountRef.current[episodeKey] = 0;
+  }, [episodeKey]);
 
-  const activeHlsUrl = useFallbackPlayback ? undefined : (episode.hlsUrl || resolvedHlsUrl);
-  const activeCdn = episode.cdn || resolvedCdn;
-  const hasExternalStream = Boolean(activeHlsUrl || (!useFallbackPlayback && episode.videoUrl));
+  // Reset overrides if apiBaseUrl changes (user switched line)
+  const prevApiBaseUrlRef = useRef(apiBaseUrl);
+  useEffect(() => {
+    if (prevApiBaseUrlRef.current !== apiBaseUrl) {
+      prevApiBaseUrlRef.current = apiBaseUrl;
+      setStreamOverrides({});
+      invalidatedUrlsRef.current.clear();
+      autoRefreshCountRef.current = {};
+      setUseFallbackPlayback(false);
+      setStreamError(null);
+      setFetchRequest((prev) => ({
+        key: episodeKey,
+        forceRefresh: true,
+        nonce: prev.nonce + 1,
+        manual: true,
+      }));
+      setPlayerReloadToken((n) => n + 1);
+    }
+  }, [apiBaseUrl, episodeKey]);
+
+  const currentOverride = useMemo(() => {
+    const entry = streamOverrides[episodeKey];
+    if (!entry) return undefined;
+    if (entry.apiBaseUrl !== apiBaseUrl) return undefined;
+    if (invalidatedUrlsRef.current.has(entry.streamUrl)) return undefined;
+    return entry;
+  }, [streamOverrides, episodeKey, apiBaseUrl]);
+
+  const propHlsUrl = useMemo(() => {
+    if (!episode.hlsUrl) return undefined;
+    if (invalidatedUrlsRef.current.has(episode.hlsUrl)) return undefined;
+    return episode.hlsUrl;
+  }, [episode.hlsUrl, playerReloadToken, fetchRequest.nonce]);
+
+  const activeHlsUrl = useFallbackPlayback
+    ? undefined
+    : currentOverride?.streamUrl || propHlsUrl;
+  const activeCdn = currentOverride?.cdn || episode.cdn;
+  const hasExternalStream = Boolean(
+    activeHlsUrl || (!useFallbackPlayback && episode.videoUrl)
+  );
 
   const [isPlaying, setIsPlaying] = useState(true);
   const [isMuted, setIsMuted] = useState(false);
@@ -525,57 +241,177 @@ export function TheaterPlayer({
   const [showEpisodeSheet, setShowEpisodeSheet] = useState(false);
   const [showMoreSheet, setShowMoreSheet] = useState(false);
   const [preloadTriggered, setPreloadTriggered] = useState(false);
-  const [retryToken, setRetryToken] = useState(0);
 
-  // Resolve remote HLS stream URL if needed
+  // Resolve remote HLS stream URL (fresh override map + forceRefresh support)
   useEffect(() => {
     let active = true;
+    const isExplicitRefreshForCurrent =
+      fetchRequest.key === episodeKey &&
+      fetchRequest.forceRefresh &&
+      fetchRequest.nonce > 0;
 
-    if (episode.hlsUrl) {
-      setResolvedHlsUrl(episode.hlsUrl);
-      if (episode.cdn) setResolvedCdn(episode.cdn);
+    if (!isExplicitRefreshForCurrent && (currentOverride?.streamUrl || propHlsUrl)) {
       setStreamError(null);
+      setIsRetryingStream(false);
       return;
     }
 
-    if (apiBaseUrl) {
-      setIsBuffering(true);
-      setStreamError(null);
-
-      fetchEpisodePlayback(apiBaseUrl, drama.id, episode.number)
-        .then((info) => {
-          if (!active) return;
-          if (info?.streamUrl) {
-            episode.hlsUrl = info.streamUrl;
-            if (info.cdn) episode.cdn = info.cdn;
-            setResolvedHlsUrl(info.streamUrl);
-            setResolvedCdn(info.cdn);
-            setStreamError(null);
-          } else {
-            setResolvedHlsUrl(undefined);
-            setResolvedCdn(undefined);
-            setStreamError('当前线路未能获取到有效视频流，建议切换极速线路或使用剧照预览播放。');
-          }
-        })
-        .catch((err) => {
-          if (!active) return;
-          setResolvedHlsUrl(undefined);
-          setResolvedCdn(undefined);
-          const msg = err instanceof Error ? err.message : '网络请求失败';
-          setStreamError(`视频流解析受阻（${msg}），建议切换极速线路或使用剧照预览播放。`);
-        })
-        .finally(() => {
-          if (active) setIsBuffering(false);
-        });
-
-      return () => {
-        active = false;
-      };
-    } else {
-      setResolvedHlsUrl(undefined);
-      setResolvedCdn(undefined);
+    if (!apiBaseUrl) {
+      setIsRetryingStream(false);
+      if (isExplicitRefreshForCurrent && !episode.videoUrl) {
+        setStreamError('当前为离线演示线路，请切换在线线路或使用剧照预览播放。');
+      }
+      return;
     }
-  }, [apiBaseUrl, drama.id, episode, retryToken]);
+
+    setIsBuffering(true);
+    setStreamError(null);
+    if (isExplicitRefreshForCurrent) {
+      setIsRetryingStream(true);
+    }
+
+    const requestPlayback = fetchEpisodePlayback as FetchEpisodePlaybackWithOptions;
+    requestPlayback(
+      apiBaseUrl,
+      drama.id,
+      episode.number,
+      isExplicitRefreshForCurrent ? { forceRefresh: true } : undefined
+    )
+      .then((info) => {
+        if (!active) return;
+        if (info?.streamUrl) {
+          const freshUrl = info.streamUrl;
+          // For automatic expiry recovery, avoid looping on the exact same failed URL
+          if (
+            !fetchRequest.manual &&
+            fetchRequest.failedUrl &&
+            freshUrl === fetchRequest.failedUrl
+          ) {
+            setStreamError('播放地址刷新后仍未更新，建议切换其他线路或稍后重试。');
+            return;
+          }
+
+          invalidatedUrlsRef.current.delete(freshUrl);
+          setStreamOverrides((prev) => ({
+            ...prev,
+            [episodeKey]: {
+              streamUrl: freshUrl,
+              cdn: info.cdn,
+              apiBaseUrl,
+              fetchedAt: Date.now(),
+            },
+          }));
+          setStreamError(null);
+          setPlayerReloadToken((n) => n + 1);
+        } else {
+          setStreamError('当前线路未能获取到有效视频流，建议重试或切换极速线路。');
+        }
+      })
+      .catch((err) => {
+        if (!active) return;
+        const msg = err instanceof Error ? err.message : '网络请求失败';
+        setStreamError(`视频流解析受阻（${msg}），建议重试或切换极速线路。`);
+      })
+      .finally(() => {
+        if (active) {
+          setIsBuffering(false);
+          setIsRetryingStream(false);
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [
+    apiBaseUrl,
+    currentOverride?.streamUrl,
+    drama.id,
+    episode.number,
+    episode.videoUrl,
+    episodeKey,
+    fetchRequest,
+    propHlsUrl,
+  ]);
+
+  const triggerManualRetry = useCallback(() => {
+    const failedUrl = activeHlsUrl || episode.videoUrl;
+    if (failedUrl) {
+      invalidatedUrlsRef.current.add(failedUrl);
+    }
+    autoRefreshCountRef.current[episodeKey] = 0;
+    setUseFallbackPlayback(false);
+    setStreamError(null);
+    setIsPlaying(true);
+
+    if (apiBaseUrl) {
+      setStreamOverrides((prev) => {
+        const next = { ...prev };
+        delete next[episodeKey];
+        return next;
+      });
+      setFetchRequest((prev) => ({
+        key: episodeKey,
+        forceRefresh: true,
+        nonce: prev.nonce + 1,
+        manual: true,
+        failedUrl,
+      }));
+    } else {
+      if (failedUrl) {
+        invalidatedUrlsRef.current.delete(failedUrl);
+      }
+      setPlayerReloadToken((n) => n + 1);
+    }
+  }, [activeHlsUrl, apiBaseUrl, episode.videoUrl, episodeKey]);
+
+  const handlePlaybackStreamError = useCallback(
+    (errInfo: StreamErrorInfo) => {
+      const failedUrl = activeHlsUrl || episode.videoUrl;
+      const isAuthExpired = Boolean(
+        errInfo.isAuthOrExpired ||
+          isAuthOrExpiredMessage(errInfo.message, errInfo.httpStatus)
+      );
+      const refreshCount = autoRefreshCountRef.current[episodeKey] ?? 0;
+
+      if (apiBaseUrl && isAuthExpired && refreshCount < 1) {
+        autoRefreshCountRef.current[episodeKey] = refreshCount + 1;
+        if (failedUrl) {
+          invalidatedUrlsRef.current.add(failedUrl);
+        }
+        setStreamOverrides((prev) => {
+          const next = { ...prev };
+          delete next[episodeKey];
+          return next;
+        });
+        setIsBuffering(true);
+        setStreamError(null);
+        onNotify('播放链接已过期，正在自动重新获取...');
+        setFetchRequest((prev) => ({
+          key: episodeKey,
+          forceRefresh: true,
+          nonce: prev.nonce + 1,
+          manual: false,
+          failedUrl,
+        }));
+        return;
+      }
+
+      setIsBuffering(false);
+      setStreamError(
+        errInfo.message || '片源流暂时无法播放，请重试播放或切换其他线路。'
+      );
+    },
+    [activeHlsUrl, apiBaseUrl, episode.videoUrl, episodeKey, onNotify]
+  );
+
+  const handleOpenLineSelectorAction = useCallback(() => {
+    if (onOpenLineSelector) {
+      onOpenLineSelector();
+      return;
+    }
+    window.dispatchEvent(new CustomEvent('huangguo:open-line-selector'));
+    onNotify('请前往顶部或设置页切换播放线路');
+  }, [onNotify, onOpenLineSelector]);
 
   // Native Media3 (AndroidX ExoPlayer) Availability Check
   const isCapacitor = useMemo(() => Capacitor.isNativePlatform(), []);
@@ -593,55 +429,14 @@ export function TheaterPlayer({
     h: 0,
   });
   const [hudVisible, setHudVisible] = useState(true);
-
-  // Gestures & Floating Overlays
-  const [hearts, setHearts] = useState<HeartBubble[]>([]);
-  const [isSpeedBoosting, setIsSpeedBoosting] = useState(false);
-  const [brightness, setBrightness] = useState(1.0);
-  const [volume, setVolume] = useState(1.0);
-  const [isAdjustingBrightness, setIsAdjustingBrightness] = useState(false);
-  const [isAdjustingVolume, setIsAdjustingVolume] = useState(false);
-  const [dragDeltaY, setDragDeltaY] = useState(0);
-  const [isDraggingEpisode, setIsDraggingEpisode] = useState(false);
-  const [seekHUD, setSeekHUD] = useState<{
-    visible: boolean;
-    targetTime: number;
-    deltaSeconds: number;
-  } | null>(null);
-
   const [isCleanMode, setIsCleanMode] = useState(false);
   const [autoAdvance, setAutoAdvance] = useState(true);
 
   const stageRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const hlsRef = useRef<Hls | null>(null);
-  const stallAttemptsRef = useRef(0);
   const currentTimeRef = useRef(initialTimeSeconds);
   const hudTimerRef = useRef<number | null>(null);
   const landscapeUsedFullscreenRef = useRef(false);
-
-  // Gesture state refs
-  const touchStartRef = useRef<{
-    x: number;
-    y: number;
-    startLocalX: number;
-    time: number;
-    stageW: number;
-    stageH: number;
-    startBrightness: number;
-    startVolume: number;
-    startSeekTime: number;
-  } | null>(null);
-  const longPressTimerRef = useRef<number | null>(null);
-  const singleTapTimerRef = useRef<number | null>(null);
-  const lastTapTimeRef = useRef(0);
-  const lastTapPosRef = useRef({ x: 0, y: 0 });
-  const lastTouchHandledAtRef = useRef(0);
-  const brightnessTimerRef = useRef<number | null>(null);
-  const volumeTimerRef = useRef<number | null>(null);
-  const gestureTypeRef = useRef<
-    'none' | 'long_press' | 'seek' | 'brightness' | 'volume' | 'swipe'
-  >('none');
 
   const isFollowed = followedIds.includes(drama.id);
   const isLiked = likedEpisodeKeys.includes(
@@ -664,7 +459,7 @@ export function TheaterPlayer({
       window.removeEventListener('resize', updateViewportState);
       window.removeEventListener('orientationchange', updateViewportState);
     };
-  }, []);
+  }, [isCapacitor]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -708,11 +503,10 @@ export function TheaterPlayer({
   }, [isFullscreen, isLandscape, isPortraitMobile, isDeviceLandscape]);
 
   const effectiveLandscape = isLandscape || isDeviceLandscape;
-  // On native Android with Media3, rotation is handled at the Activity window level;
-  // CSS 90deg fallback engages ONLY in web/fallback when native orientation lock cannot rotate viewport.
   const isRotatedMobileLandscape = !useNativeMedia3 && isLandscape && isPortraitMobile;
   const isImmersiveLandscape =
-    effectiveLandscape && (isCapacitor || window.innerWidth <= 1024 || isDeviceLandscape || isFullscreen);
+    effectiveLandscape &&
+    (isCapacitor || window.innerWidth <= 1024 || isDeviceLandscape || isFullscreen);
   const isImmersiveOverlay =
     isFullscreen || isRotatedMobileLandscape || isDeviceLandscape;
 
@@ -725,7 +519,6 @@ export function TheaterPlayer({
       : fitMode;
   const mediaFitClass = effectiveFit === 'contain' ? 'object-contain' : 'object-cover';
 
-  // Lock body scroll on mobile theater & immersive overlays so background never bounces
   useEffect(() => {
     if (!isImmersiveOverlay && !isPortraitMobile) return;
     const prevOverflow = document.body.style.overflow;
@@ -735,9 +528,6 @@ export function TheaterPlayer({
     };
   }, [isImmersiveOverlay, isPortraitMobile]);
 
-  // Auto-hide HUD ONLY in landscape/fullscreen mode.
-  // In portrait HongGuo/TikTok mode, the clean lightweight overlay stays accessible
-  // so users never have to double-tap just to pause or find episodes (Clean Mode hides all).
   const pokeHud = useCallback(() => {
     setHudVisible(true);
     if (hudTimerRef.current) {
@@ -749,8 +539,7 @@ export function TheaterPlayer({
       (effectiveLandscape || isFullscreen) &&
       isPlaying &&
       !showEpisodeSheet &&
-      !showMoreSheet &&
-      !isSpeedBoosting
+      !showMoreSheet
     ) {
       hudTimerRef.current = window.setTimeout(() => {
         setHudVisible(false);
@@ -762,7 +551,6 @@ export function TheaterPlayer({
     isPlaying,
     showEpisodeSheet,
     showMoreSheet,
-    isSpeedBoosting,
   ]);
 
   useEffect(() => {
@@ -881,7 +669,7 @@ export function TheaterPlayer({
         try {
           await orientationApi.lock('landscape');
         } catch {
-          // Desktop / wide viewport renders widescreen cinema stage
+          // Desktop renders widescreen cinema stage
         }
       }
 
@@ -909,8 +697,6 @@ export function TheaterPlayer({
     }
   }, [isLandscape, isPortraitMobile, onNotify, onPushHistoryLayer]);
 
-  // Register unified mobile back-button dismissal priority:
-  // More Sheet -> Episode Sheet -> Landscape (also exits paired fullscreen) -> Fullscreen -> let App exit Theater
   useEffect(() => {
     if (!overlayBackHandlerRef) return;
     overlayBackHandlerRef.current = () => {
@@ -988,7 +774,6 @@ export function TheaterPlayer({
     setVideoReady(!hasExternalStream);
     setBufferedRatio(hasExternalStream ? 0 : 1);
     setIsPlaying(true);
-    stallAttemptsRef.current = 0;
 
     return () => {
       onRecordProgress(
@@ -1021,17 +806,21 @@ export function TheaterPlayer({
   useEffect(() => {
     return () => {
       cancelPendingPreloads();
-      if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
-      if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
     };
   }, []);
 
   const handleNextEpisodeOrDrama = useCallback(() => {
     if (nextEpisode) {
       if (useNativeMedia3) {
-        const nextStream = nextEpisode.hlsUrl || nextEpisode.videoUrl;
+        const nextKey = `${drama.id}:${nextEpisode.number}`;
+        const nextStream =
+          streamOverrides[nextKey]?.streamUrl ||
+          nextEpisode.hlsUrl ||
+          nextEpisode.videoUrl;
         if (nextStream) {
-          Media3Player.switchToNext({ streamUrl: nextStream, autoPlay: true }).catch(() => null);
+          Media3Player.switchToNext({ streamUrl: nextStream, autoPlay: true }).catch(
+            () => null
+          );
         } else {
           Media3Player.vibrate({ type: 'light' }).catch(() => null);
         }
@@ -1050,7 +839,15 @@ export function TheaterPlayer({
       onSelectDramaEpisode(nextDrama.id, 1, 0);
       onNotify(`切换至《${nextDrama.title}》`);
     }
-  }, [drama.id, dramas, nextEpisode, onNotify, onSelectDramaEpisode, useNativeMedia3]);
+  }, [
+    drama.id,
+    dramas,
+    nextEpisode,
+    onNotify,
+    onSelectDramaEpisode,
+    streamOverrides,
+    useNativeMedia3,
+  ]);
 
   const handlePrevEpisodeOrDrama = useCallback(() => {
     if (episode.number > 1) {
@@ -1066,337 +863,6 @@ export function TheaterPlayer({
     }
   }, [drama.id, dramas, episode.number, onNotify, onSelectDramaEpisode]);
 
-  // Native Media3 (AndroidX ExoPlayer) playback lifecycle for hardware-accelerated playback
-  useEffect(() => {
-    if (!useNativeMedia3 || !hasExternalStream) return;
-    const streamUrl = activeHlsUrl || episode.videoUrl;
-    if (!streamUrl) return;
-
-    const headers: Record<string, string> = {};
-    const cdn = activeCdn || episode.cdn;
-    if (cdn?.authKey && cdn.authValue) {
-      headers[cdn.authKey] = cdn.authValue;
-    }
-    if (cdn?.app) {
-      headers['x-cdn-app'] = cdn.app;
-    }
-
-    let active = true;
-
-    Media3Player.initPlayer({
-      streamUrl,
-      autoPlay: isPlaying,
-      startSeconds: initialTimeSeconds > 0 ? initialTimeSeconds : 0,
-      headers: Object.keys(headers).length > 0 ? headers : undefined,
-      resizeMode: effectiveFit === 'cover' ? 'zoom' : 'fit',
-    }).catch((err) => {
-      if (active) {
-        console.warn('[TheaterPlayer] Media3 init failed:', err);
-      }
-    });
-
-    const subState = Media3Player.addListener('playbackStateChanged', (ev) => {
-      if (!active) return;
-      if (ev.state === 'buffering') {
-        setIsBuffering(true);
-      } else if (ev.state === 'ready') {
-        setIsBuffering(false);
-        setVideoReady(true);
-        setStreamError(null);
-      } else if (ev.state === 'ended') {
-        setIsPlaying(false);
-        if (autoAdvance) {
-          handleNextEpisodeOrDrama();
-        }
-      }
-    });
-
-    const subPlay = Media3Player.addListener('isPlayingChanged', (ev) => {
-      if (!active) return;
-      setIsPlaying(ev.isPlaying);
-    });
-
-    const subTime = Media3Player.addListener('timeUpdate', (ev) => {
-      if (!active) return;
-      setCurrentTime(ev.currentTime);
-      currentTimeRef.current = ev.currentTime;
-      if (ev.duration > 0) {
-        setDuration(ev.duration);
-        setBufferedRatio(ev.bufferedPosition / ev.duration);
-      }
-      onRecordProgress(
-        drama.id,
-        episode.number,
-        ev.currentTime,
-        ev.duration || episode.durationSeconds,
-        false
-      );
-    });
-
-    const subSize = Media3Player.addListener('videoSizeChanged', (ev) => {
-      if (!active) return;
-      if (ev.width > 0 && ev.height > 0) {
-        setMediaAspectRatio(ev.width / ev.height);
-      }
-    });
-
-    const subErr = Media3Player.addListener('playerError', (ev) => {
-      if (!active) return;
-      setIsBuffering(false);
-      setStreamError(`原生播放异常（${ev.message}），建议切换其他线路。`);
-    });
-
-    return () => {
-      active = false;
-      subState.then((h) => h.remove());
-      subPlay.then((h) => h.remove());
-      subTime.then((h) => h.remove());
-      subSize.then((h) => h.remove());
-      subErr.then((h) => h.remove());
-    };
-  }, [
-    useNativeMedia3,
-    hasExternalStream,
-    activeHlsUrl,
-    episode.videoUrl,
-    activeCdn,
-    episode.cdn,
-    drama.id,
-    episode.number,
-    episode.durationSeconds,
-    initialTimeSeconds,
-    autoAdvance,
-    handleNextEpisodeOrDrama,
-    onRecordProgress,
-    retryToken,
-  ]);
-
-  // Cleanup native player and reset orientation on unmount
-  useEffect(() => {
-    return () => {
-      if (useNativeMedia3) {
-        Media3Player.setOrientation({ orientation: 'portrait' }).catch(() => null);
-        Media3Player.destroy().catch(() => null);
-      }
-    };
-  }, [useNativeMedia3]);
-
-  // Synchronize effectiveFit resize mode to native Media3 player
-  useEffect(() => {
-    if (useNativeMedia3) {
-      Media3Player.setResizeMode({
-        mode: effectiveFit === 'cover' ? 'zoom' : 'fit',
-      }).catch(() => null);
-    }
-  }, [effectiveFit, useNativeMedia3]);
-
-  // HLS / MP4 playback lifecycle (Web / Hls.js fallback)
-  useEffect(() => {
-    if (!hasExternalStream || useNativeMedia3) return;
-    const video = videoRef.current;
-    if (!video) return;
-
-    const hlsUrl = activeHlsUrl;
-    const mp4Url = episode.videoUrl;
-
-    const applyInitialSeek = () => {
-      if (
-        initialTimeSeconds > 0 &&
-        video.duration &&
-        initialTimeSeconds < video.duration - 2
-      ) {
-        video.currentTime = initialTimeSeconds;
-      }
-      video.playbackRate = playbackRate;
-      video.muted = isMuted;
-      if (isPlaying) {
-        video.play().catch(() => {
-          setIsPlaying(false);
-        });
-      }
-    };
-
-    if (hlsUrl && Hls.isSupported()) {
-      const hls = new Hls({
-        enableWorker: true,
-        lowLatencyMode: false,
-        maxBufferLength: 30,
-        maxMaxBufferLength: 60,
-        backBufferLength: 10,
-        startFragPrefetch: true,
-        capLevelToPlayerSize: true,
-        fragLoadingTimeOut: 10000,
-        manifestLoadingTimeOut: 8000,
-        xhrSetup: (xhr, url) => {
-          const cdn = activeCdn || episode.cdn;
-          if (cdn?.authKey && cdn.authValue) {
-            const path = String(url || '').split(/[?#]/)[0];
-            const isM3u8 = /\.m3u8$/i.test(path);
-            const isOther = /\.(?:ts|m4s|key)$/i.test(path);
-            if (
-              (isM3u8 && cdn.m3u8Enabled !== false) ||
-              (isOther && cdn.otherEnabled)
-            ) {
-              try {
-                xhr.setRequestHeader(cdn.authKey, cdn.authValue);
-                if (cdn.app) xhr.setRequestHeader('x-cdn-app', cdn.app);
-              } catch {
-                // Ignore
-              }
-            }
-          }
-        },
-      });
-
-      hlsRef.current = hls;
-      hls.loadSource(hlsUrl);
-      hls.attachMedia(video);
-
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        applyInitialSeek();
-      });
-
-      hls.on(Hls.Events.ERROR, (_event, data) => {
-        if (!data.fatal) return;
-        stallAttemptsRef.current += 1;
-
-        if (
-          data.type === Hls.ErrorTypes.NETWORK_ERROR &&
-          stallAttemptsRef.current <= 2
-        ) {
-          setIsBuffering(true);
-          hls.startLoad();
-          return;
-        }
-
-        if (
-          data.type === Hls.ErrorTypes.MEDIA_ERROR &&
-          stallAttemptsRef.current <= 2
-        ) {
-          setIsBuffering(true);
-          hls.recoverMediaError();
-          return;
-        }
-
-        if (hls.levels.length > 1 && hls.currentLevel > 0) {
-          hls.currentLevel = Math.max(0, hls.currentLevel - 1);
-          hls.startLoad();
-          onNotify('网络波动，已自动切换流畅画质');
-          return;
-        }
-
-        setIsBuffering(false);
-        setStreamError('视频流加载受阻，建议切换其他直连线路或使用剧照预览播放。');
-      });
-
-      return () => {
-        hls.destroy();
-        hlsRef.current = null;
-      };
-    }
-
-    if (hlsUrl && video.canPlayType('application/vnd.apple.mpegurl')) {
-      video.src = hlsUrl;
-    } else if (mp4Url) {
-      video.src = mp4Url;
-    }
-
-    const onLoadedMeta = () => applyInitialSeek();
-    video.addEventListener('loadedmetadata', onLoadedMeta);
-    return () => {
-      video.removeEventListener('loadedmetadata', onLoadedMeta);
-      video.removeAttribute('src');
-      video.load();
-    };
-  }, [activeHlsUrl, episode.videoUrl, hasExternalStream, retryToken]);
-
-  useEffect(() => {
-    const hls = hlsRef.current;
-    if (!hls || hls.levels.length === 0) return;
-
-    if (preferredQuality === 'auto') {
-      hls.currentLevel = -1;
-      return;
-    }
-
-    const targetHeight =
-      preferredQuality === '1080p'
-        ? 1080
-        : preferredQuality === '720p'
-          ? 720
-          : 480;
-    let bestIdx = 0;
-    let minDiff = Infinity;
-    hls.levels.forEach((lvl, idx) => {
-      const diff = Math.abs((lvl.height || 720) - targetHeight);
-      if (diff < minDiff) {
-        minDiff = diff;
-        bestIdx = idx;
-      }
-    });
-    hls.currentLevel = bestIdx;
-  }, [preferredQuality]);
-
-  useEffect(() => {
-    if (!hasExternalStream) return;
-    if (useNativeMedia3) {
-      if (isPlaying) {
-        Media3Player.play().catch(() => setIsPlaying(false));
-      } else {
-        Media3Player.pause().catch(() => null);
-      }
-      Media3Player.setSpeed({ speed: isSpeedBoosting ? 2.0 : playbackRate }).catch(() => null);
-      return;
-    }
-    const video = videoRef.current;
-    if (!video) return;
-    video.playbackRate = isSpeedBoosting ? 2.0 : playbackRate;
-    video.muted = isMuted;
-    if (isPlaying) {
-      video.play().catch(() => setIsPlaying(false));
-    } else {
-      video.pause();
-    }
-  }, [hasExternalStream, isPlaying, playbackRate, isMuted, isSpeedBoosting, useNativeMedia3]);
-
-  // Built-in GPU storyboard playback clock
-  useEffect(() => {
-    if (hasExternalStream || !isPlaying) return;
-
-    const effectiveRate = isSpeedBoosting ? 2.0 : playbackRate;
-    const intervalMs = 250;
-    const timer = window.setInterval(() => {
-      setCurrentTime((prev) => {
-        const next = prev + (intervalMs / 1000) * effectiveRate;
-        if (next >= duration) {
-          window.clearInterval(timer);
-          onRecordProgress(drama.id, episode.number, duration, duration, true);
-          if (autoAdvance) {
-            window.setTimeout(() => handleNextEpisodeOrDrama(), 200);
-          } else {
-            setIsPlaying(false);
-          }
-          return duration;
-        }
-        onRecordProgress(drama.id, episode.number, next, duration, false);
-        return next;
-      });
-    }, intervalMs);
-
-    return () => window.clearInterval(timer);
-  }, [
-    autoAdvance,
-    drama.id,
-    duration,
-    episode.number,
-    handleNextEpisodeOrDrama,
-    hasExternalStream,
-    isPlaying,
-    isSpeedBoosting,
-    onRecordProgress,
-    playbackRate,
-  ]);
-
   const handleSeek = useCallback(
     (seconds: number) => {
       setCurrentTime(seconds);
@@ -1410,7 +876,15 @@ export function TheaterPlayer({
       onRecordProgress(drama.id, episode.number, seconds, duration, true);
       pokeHud();
     },
-    [drama.id, duration, episode.number, hasExternalStream, onRecordProgress, pokeHud, useNativeMedia3]
+    [
+      drama.id,
+      duration,
+      episode.number,
+      hasExternalStream,
+      onRecordProgress,
+      pokeHud,
+      useNativeMedia3,
+    ]
   );
 
   const togglePlayPause = useCallback(() => {
@@ -1436,375 +910,158 @@ export function TheaterPlayer({
     pokeHud();
   }, [drama.id, duration, episode.number, onRecordProgress, pokeHud, useNativeMedia3]);
 
-  // Desktop keyboard shortcuts
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT')
-      ) {
-        return;
-      }
-
-      if (event.code === 'Space') {
-        event.preventDefault();
-        togglePlayPause();
-      } else if (event.key === 'f' || event.key === 'F') {
-        event.preventDefault();
-        void toggleFullscreen();
-      } else if (event.key === 'l' || event.key === 'L') {
-        event.preventDefault();
-        void toggleLandscape();
-      } else if (event.key === 'Escape') {
-        if (showMoreSheet) {
-          setShowMoreSheet(false);
-        } else if (showEpisodeSheet) {
-          setShowEpisodeSheet(false);
-        } else if (isFullscreen && !document.fullscreenElement) {
-          setIsFullscreen(false);
-          onNotify('已退出全屏');
-        } else if (isLandscape) {
-          setIsLandscape(false);
-          onNotify('已恢复竖屏刷剧');
-        }
-      } else if (event.code === 'ArrowDown') {
-        event.preventDefault();
-        handleNextEpisodeOrDrama();
-      } else if (event.code === 'ArrowUp') {
-        event.preventDefault();
-        handlePrevEpisodeOrDrama();
-      } else if (event.code === 'ArrowRight') {
-        event.preventDefault();
-        handleSeek(Math.min(duration, currentTimeRef.current + 5));
-      } else if (event.code === 'ArrowLeft') {
-        event.preventDefault();
-        handleSeek(Math.max(0, currentTimeRef.current - 5));
-      }
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    duration,
-    handleNextEpisodeOrDrama,
-    handlePrevEpisodeOrDrama,
-    handleSeek,
+  // Gestures & keyboard shortcuts hook
+  const gestures = usePlayerGestures({
+    stageRef,
+    videoRef,
+    currentTimeRef,
+    useNativeMedia3,
+    isRotatedMobileLandscape,
+    effectiveLandscape,
     isFullscreen,
-    isLandscape,
-    onNotify,
+    hudVisible,
+    isCleanMode,
     showEpisodeSheet,
     showMoreSheet,
-    toggleFullscreen,
-    toggleLandscape,
-    togglePlayPause,
-  ]);
+    duration,
+    playbackRate,
+    isMuted,
+    isLiked,
+    episodeNumber: episode.number,
+    totalEpisodes: drama.episodes.length,
+    dramasCount: dramas.length,
+    dramaId: drama.id,
+    onExitCleanMode: () => setIsCleanMode(false),
+    onPokeHud: pokeHud,
+    onTogglePlayPause: togglePlayPause,
+    onSeek: handleSeek,
+    onToggleLike,
+    onNextEpisodeOrDrama: handleNextEpisodeOrDrama,
+    onPrevEpisodeOrDrama: handlePrevEpisodeOrDrama,
+    onToggleFullscreen: () => void toggleFullscreen(),
+    onToggleLandscape: () => void toggleLandscape(),
+    onCloseMoreSheet: () => setShowMoreSheet(false),
+    onCloseEpisodeSheet: () => setShowEpisodeSheet(false),
+    onExitFullscreenState: () => setIsFullscreen(false),
+    onExitLandscapeState: () => setIsLandscape(false),
+    onSetMuted: setIsMuted,
+    onNotify,
+  });
 
-  // Conflict-free HongGuo/TikTok Touch Gesture State Machine
-  const handleTouchStart = (event: TouchEvent<HTMLDivElement>) => {
-    if (event.touches.length !== 1) return;
+  // Native Media3 playback & audio focus/lifecycle hook
+  useNativeMedia3Player({
+    enabled: useNativeMedia3 && hasExternalStream,
+    streamUrl: activeHlsUrl || episode.videoUrl,
+    cdn: activeCdn,
+    dramaId: drama.id,
+    episodeNumber: episode.number,
+    durationSeconds: episode.durationSeconds,
+    initialTimeSeconds,
+    isPlaying,
+    playbackRate,
+    isSpeedBoosting: gestures.isSpeedBoosting,
+    volume: gestures.volume,
+    isMuted,
+    effectiveFit,
+    autoAdvance,
+    retryToken: playerReloadToken,
+    currentTimeRef,
+    onBufferingChange: setIsBuffering,
+    onVideoReady: useCallback(() => {
+      setVideoReady(true);
+      setStreamError(null);
+    }, []),
+    onPlayingChange: setIsPlaying,
+    onTimeUpdate: useCallback((t: number, d?: number, buf?: number) => {
+      setCurrentTime(t);
+      if (d !== undefined) setDuration(d);
+      if (buf !== undefined) setBufferedRatio(buf);
+    }, []),
+    onAspectRatioChange: setMediaAspectRatio,
+    onEnded: handleNextEpisodeOrDrama,
+    onStreamError: handlePlaybackStreamError,
+    onLifecycleNotice: onNotify,
+    onRecordProgress,
+  });
 
-    // Never hijack touches on buttons, progress bar, or bottom sheets
-    const targetEl = event.target as HTMLElement | null;
-    if (
-      targetEl?.closest('button, input, a, [role="dialog"], [data-no-gesture="true"]')
-    ) {
-      touchStartRef.current = null;
-      return;
-    }
+  // Web / lazy hls.js playback hook
+  useHlsWebPlayer({
+    enabled: !useNativeMedia3 && hasExternalStream,
+    videoRef,
+    hlsUrl: activeHlsUrl,
+    mp4Url: episode.videoUrl,
+    cdn: activeCdn,
+    initialTimeSeconds,
+    preferredQuality,
+    isPlaying,
+    playbackRate,
+    isSpeedBoosting: gestures.isSpeedBoosting,
+    isMuted,
+    volume: gestures.volume,
+    retryToken: playerReloadToken,
+    onBufferingChange: setIsBuffering,
+    onPlayingChange: setIsPlaying,
+    onStreamError: handlePlaybackStreamError,
+    onNotify,
+  });
 
-    const touch = event.touches[0];
-    const stage = stageRef.current;
-    const rect = stage?.getBoundingClientRect();
-    const stageW = isRotatedMobileLandscape
-      ? rect?.height || window.innerHeight
-      : rect?.width || window.innerWidth;
-    const stageH = isRotatedMobileLandscape
-      ? rect?.width || window.innerWidth
-      : rect?.height || window.innerHeight;
-    const touchX = isRotatedMobileLandscape
-      ? touch.clientY - (rect?.top || 0)
-      : touch.clientX - (rect?.left || 0);
-    const touchY = isRotatedMobileLandscape
-      ? (rect?.right || window.innerWidth) - touch.clientX
-      : touch.clientY - (rect?.top || 0);
+  // Web & storyboard background pause + foreground resume notification
+  useWebBackgroundLifecycle({
+    enabled: !useNativeMedia3 || !hasExternalStream,
+    isPlaying,
+    videoRef,
+    onPauseForBackground: useCallback(() => {
+      setIsPlaying(false);
+      onRecordProgress(
+        drama.id,
+        episode.number,
+        currentTimeRef.current,
+        duration,
+        true
+      );
+    }, [drama.id, duration, episode.number, onRecordProgress]),
+    onForegroundReturn: useCallback(() => {
+      onNotify('应用已回到前台，点击继续播放');
+    }, [onNotify]),
+  });
 
-    lastTouchHandledAtRef.current = Date.now();
-    pokeHud();
+  // Built-in GPU storyboard playback clock
+  useEffect(() => {
+    if (hasExternalStream || !isPlaying) return;
 
-    const now = Date.now();
-    const tapInterval = now - lastTapTimeRef.current;
-    const dist = Math.hypot(
-      touch.clientX - lastTapPosRef.current.x,
-      touch.clientY - lastTapPosRef.current.y
-    );
-
-    // Double-tap to Like (cancels pending single-tap play/pause cleanly!)
-    if (tapInterval < 260 && dist < 38) {
-      if (singleTapTimerRef.current) {
-        window.clearTimeout(singleTapTimerRef.current);
-        singleTapTimerRef.current = null;
-      }
-      if (longPressTimerRef.current) {
-        window.clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
-      }
-      gestureTypeRef.current = 'none';
-      touchStartRef.current = null;
-      lastTapTimeRef.current = 0;
-
-      const newHeart: HeartBubble = {
-        id: Date.now() + Math.random(),
-        x: touchX,
-        y: touchY,
-        rotate: (Math.random() - 0.5) * 30,
-      };
-      setHearts((prev) => [...prev, newHeart]);
-      window.setTimeout(() => {
-        setHearts((prev) => prev.filter((h) => h.id !== newHeart.id));
-      }, 850);
-
-      if (useNativeMedia3) {
-        Media3Player.vibrate({ type: 'medium' }).catch(() => null);
-      } else if (typeof navigator !== 'undefined' && navigator.vibrate) {
-        navigator.vibrate(20);
-      }
-
-      if (!isLiked) {
-        onToggleLike(drama.id, episode.number);
-      }
-      return;
-    }
-
-    lastTapTimeRef.current = now;
-    lastTapPosRef.current = { x: touch.clientX, y: touch.clientY };
-    gestureTypeRef.current = 'none';
-
-    touchStartRef.current = {
-      x: touch.clientX,
-      y: touch.clientY,
-      startLocalX: touchX,
-      time: now,
-      stageW,
-      stageH,
-      startBrightness: brightness,
-      startVolume: videoRef.current ? videoRef.current.volume : volume,
-      startSeekTime: currentTimeRef.current,
-    };
-
-    // Long press > 400ms activates 2.0x speed boost
-    if (longPressTimerRef.current) {
-      window.clearTimeout(longPressTimerRef.current);
-    }
-    longPressTimerRef.current = window.setTimeout(() => {
-      if (gestureTypeRef.current === 'none' && touchStartRef.current) {
-        gestureTypeRef.current = 'long_press';
-        setIsSpeedBoosting(true);
-        if (useNativeMedia3) {
-          Media3Player.setSpeed({ speed: 2.0 }).catch(() => null);
-        } else if (videoRef.current) {
-          videoRef.current.playbackRate = 2.0;
+    const effectiveRate = gestures.isSpeedBoosting ? 2.0 : playbackRate;
+    const intervalMs = 250;
+    const timer = window.setInterval(() => {
+      setCurrentTime((prev) => {
+        const next = prev + (intervalMs / 1000) * effectiveRate;
+        if (next >= duration) {
+          window.clearInterval(timer);
+          onRecordProgress(drama.id, episode.number, duration, duration, true);
+          if (autoAdvance) {
+            window.setTimeout(() => handleNextEpisodeOrDrama(), 200);
+          } else {
+            setIsPlaying(false);
+          }
+          return duration;
         }
-        if (useNativeMedia3) {
-          Media3Player.vibrate({ type: 'selection' }).catch(() => null);
-        } else if (typeof navigator !== 'undefined' && navigator.vibrate) {
-          navigator.vibrate(18);
-        }
-      }
-    }, 400);
-  };
-
-  const handleTouchMove = (event: TouchEvent<HTMLDivElement>) => {
-    if (!touchStartRef.current || event.touches.length !== 1) return;
-    const touch = event.touches[0];
-    const start = touchStartRef.current;
-    const dx = isRotatedMobileLandscape
-      ? touch.clientY - start.y
-      : touch.clientX - start.x;
-    const dy = isRotatedMobileLandscape
-      ? start.x - touch.clientX
-      : touch.clientY - start.y;
-    const absDx = Math.abs(dx);
-    const absDy = Math.abs(dy);
-
-    if (Math.hypot(dx, dy) > 10 && longPressTimerRef.current) {
-      window.clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-
-    if (gestureTypeRef.current === 'long_press') {
-      return;
-    }
-
-    // Lock gesture intent:
-    // Portrait mode -> ANY vertical swipe switches episodes (zero accidental brightness/volume conflict!)
-    // Landscape/Fullscreen -> Left 30% brightness, Right 30% volume, Center 40% episode swipe
-    if (gestureTypeRef.current === 'none') {
-      if (absDx > 16 && absDx > absDy * 1.25) {
-        gestureTypeRef.current = 'seek';
-      } else if (absDy > 14 && absDy > absDx * 1.15) {
-        if (start.startLocalX < start.stageW * 0.3) {
-          gestureTypeRef.current = 'brightness';
-        } else if (start.startLocalX > start.stageW * 0.7) {
-          gestureTypeRef.current = 'volume';
-        } else {
-          gestureTypeRef.current = 'swipe';
-        }
-      }
-    }
-
-    if (gestureTypeRef.current === 'seek') {
-      const deltaSec = (dx / start.stageW) * Math.min(90, Math.max(30, duration * 0.45));
-      const targetTime = Math.max(0, Math.min(duration, start.startSeekTime + deltaSec));
-      setSeekHUD({
-        visible: true,
-        targetTime,
-        deltaSeconds: deltaSec,
+        onRecordProgress(drama.id, episode.number, next, duration, false);
+        return next;
       });
-    } else if (gestureTypeRef.current === 'brightness') {
-      const nextB = Math.max(
-        0.2,
-        Math.min(1.0, start.startBrightness - (dy / start.stageH) * 1.2)
-      );
-      setBrightness(nextB);
-      setIsAdjustingBrightness(true);
-      if (brightnessTimerRef.current) window.clearTimeout(brightnessTimerRef.current);
-    } else if (gestureTypeRef.current === 'volume') {
-      const nextV = Math.max(
-        0,
-        Math.min(1.0, start.startVolume - (dy / start.stageH) * 1.2)
-      );
-      setVolume(nextV);
-      setIsAdjustingVolume(true);
-      if (useNativeMedia3) {
-        Media3Player.setVolume({ volume: nextV }).catch(() => null);
-        if (nextV > 0 && isMuted) setIsMuted(false);
-      } else if (videoRef.current) {
-        videoRef.current.volume = nextV;
-        if (nextV > 0 && isMuted) setIsMuted(false);
-      }
-      if (volumeTimerRef.current) window.clearTimeout(volumeTimerRef.current);
-    } else if (gestureTypeRef.current === 'swipe') {
-      setIsDraggingEpisode(true);
-      const isTopBoundary = episode.number <= 1 && dy > 0;
-      const isBottomBoundary =
-        episode.number >= drama.episodes.length && dramas.length <= 1 && dy < 0;
-      const effectiveDy = isTopBoundary || isBottomBoundary ? dy * 0.28 : dy * 0.78;
-      setDragDeltaY(effectiveDy);
-    }
-  };
+    }, intervalMs);
 
-  const handleTouchEnd = () => {
-    if (longPressTimerRef.current) {
-      window.clearTimeout(longPressTimerRef.current);
-      longPressTimerRef.current = null;
-    }
-
-    const start = touchStartRef.current;
-    const gType = gestureTypeRef.current;
-
-    if (gType === 'long_press') {
-      setIsSpeedBoosting(false);
-      if (useNativeMedia3) {
-        Media3Player.setSpeed({ speed: playbackRate }).catch(() => null);
-      } else if (videoRef.current) {
-        videoRef.current.playbackRate = playbackRate;
-      }
-      gestureTypeRef.current = 'none';
-      touchStartRef.current = null;
-      return;
-    }
-
-    if (gType === 'seek') {
-      if (seekHUD) {
-        handleSeek(seekHUD.targetTime);
-        setSeekHUD(null);
-      }
-      gestureTypeRef.current = 'none';
-      touchStartRef.current = null;
-      return;
-    }
-
-    if (gType === 'brightness') {
-      brightnessTimerRef.current = window.setTimeout(() => {
-        setIsAdjustingBrightness(false);
-      }, 700);
-      gestureTypeRef.current = 'none';
-      touchStartRef.current = null;
-      return;
-    }
-
-    if (gType === 'volume') {
-      volumeTimerRef.current = window.setTimeout(() => {
-        setIsAdjustingVolume(false);
-      }, 700);
-      gestureTypeRef.current = 'none';
-      touchStartRef.current = null;
-      return;
-    }
-
-    if (gType === 'swipe') {
-      const currentDy = dragDeltaY;
-      setDragDeltaY(0);
-      setIsDraggingEpisode(false);
-
-      if (currentDy < -56) {
-        if (episode.number >= drama.episodes.length && dramas.length <= 1) {
-          onNotify('已经是最后一集了');
-        } else {
-          handleNextEpisodeOrDrama();
-        }
-      } else if (currentDy > 56) {
-        if (episode.number <= 1) {
-          onNotify('已经是第一集了');
-        } else {
-          handlePrevEpisodeOrDrama();
-        }
-      }
-      gestureTypeRef.current = 'none';
-      touchStartRef.current = null;
-      return;
-    }
-
-    // Pure single tap on video area -> wait 230ms so double-tap can cancel, then toggle play/pause cleanly
-    if (start && Date.now() - start.time < 320) {
-      if (singleTapTimerRef.current) {
-        window.clearTimeout(singleTapTimerRef.current);
-      }
-      singleTapTimerRef.current = window.setTimeout(() => {
-        singleTapTimerRef.current = null;
-        if (isCleanMode) {
-          setIsCleanMode(false);
-          pokeHud();
-        } else if ((effectiveLandscape || isFullscreen) && !hudVisible) {
-          pokeHud();
-        } else {
-          togglePlayPause();
-        }
-      }, 230);
-    }
-
-    gestureTypeRef.current = 'none';
-    touchStartRef.current = null;
-  };
-
-  const handleStageMouseClick = () => {
-    // Ignore synthesized mouse click right after touch interaction
-    if (Date.now() - lastTouchHandledAtRef.current < 500) return;
-
-    if (isCleanMode) {
-      setIsCleanMode(false);
-      pokeHud();
-      return;
-    }
-    if ((effectiveLandscape || isFullscreen) && !hudVisible) {
-      pokeHud();
-      return;
-    }
-    togglePlayPause();
-  };
+    return () => window.clearInterval(timer);
+  }, [
+    autoAdvance,
+    drama.id,
+    duration,
+    episode.number,
+    gestures.isSpeedBoosting,
+    handleNextEpisodeOrDrama,
+    hasExternalStream,
+    isPlaying,
+    onRecordProgress,
+    playbackRate,
+  ]);
 
   const handleShare = async () => {
     const shareText = `正在黄果短剧观看《${drama.title}》第 ${episode.number} 集`;
@@ -1911,7 +1168,6 @@ export function TheaterPlayer({
     }
   }, []);
 
-  // Full 100dvh on portrait mobile (no bottom nav fighting for space!); spacious cinema stage on desktop
   const stageBg = useNativeMedia3 ? 'bg-transparent' : 'bg-black';
   const stageContainerClass = isRotatedMobileLandscape
     ? `fixed top-1/2 left-1/2 z-50 w-[100dvh] h-[100vw] -translate-x-1/2 -translate-y-1/2 rotate-90 origin-center rounded-none border-0 ${stageBg}`
@@ -1927,7 +1183,6 @@ export function TheaterPlayer({
   const shouldLiftLandscapeMedia =
     isCompactPortrait && isLandscapeMedia && effectiveFit === 'contain';
 
-  // Anchor the prominent "全屏观看" CTA directly beneath the fitted horizontal video frame
   const landscapePromptTop = useMemo(() => {
     const stageW = stageSize.w || 390;
     const stageH = stageSize.h || 780;
@@ -1963,10 +1218,10 @@ export function TheaterPlayer({
           data-testid="theater-stage"
           ref={stageRef}
           onMouseMove={pokeHud}
-          onTouchStart={handleTouchStart}
-          onTouchMove={handleTouchMove}
-          onTouchEnd={handleTouchEnd}
-          onTouchCancel={handleTouchEnd}
+          onTouchStart={gestures.handleTouchStart}
+          onTouchMove={gestures.handleTouchMove}
+          onTouchEnd={gestures.handleTouchEnd}
+          onTouchCancel={gestures.handleTouchEnd}
           className={`${stageContainerClass} touch-stage overflow-hidden`}
         >
           {/* Vertical Drag & Peeking Canvas */}
@@ -1974,8 +1229,10 @@ export function TheaterPlayer({
             className="absolute inset-0 w-full h-full overflow-hidden"
             style={{
               transform:
-                dragDeltaY !== 0 ? `translate3d(0, ${dragDeltaY}px, 0)` : undefined,
-              transition: isDraggingEpisode
+                gestures.dragDeltaY !== 0
+                  ? `translate3d(0, ${gestures.dragDeltaY}px, 0)`
+                  : undefined,
+              transition: gestures.isDraggingEpisode
                 ? 'none'
                 : 'transform 240ms cubic-bezier(0.16, 1, 0.3, 1)',
             }}
@@ -1990,7 +1247,6 @@ export function TheaterPlayer({
               />
             )}
 
-            {/* Media Framing Box (optically lifted in portrait for horizontal videos so bottom HUD never collides) */}
             <div
               className={`absolute inset-x-0 top-0 transition-[bottom] duration-200 ${
                 shouldLiftLandscapeMedia ? 'bottom-[12%]' : 'bottom-0'
@@ -2082,10 +1338,15 @@ export function TheaterPlayer({
                       setIsPlaying(false);
                     }
                   }}
-                  onError={() => {
+                  onError={(e) => {
                     if (useNativeMedia3) return;
-                    setIsBuffering(false);
-                    setStreamError('片源流暂时无法播放，建议切换其他极速线路或使用剧照预览。');
+                    const mediaErr = e.currentTarget.error;
+                    handlePlaybackStreamError({
+                      message:
+                        mediaErr?.message ||
+                        '片源流暂时无法播放，请重试播放或切换其他极速线路。',
+                      isAuthOrExpired: isAuthOrExpiredMessage(mediaErr?.message),
+                    });
                   }}
                   className={
                     useNativeMedia3
@@ -2126,32 +1387,32 @@ export function TheaterPlayer({
           {/* Screen Brightness Overlay */}
           <div
             className="absolute inset-0 bg-black pointer-events-none transition-opacity duration-75 z-20"
-            style={{ opacity: Math.max(0, 1 - brightness) }}
+            style={{ opacity: Math.max(0, 1 - gestures.brightness) }}
             aria-hidden="true"
           />
 
           {/* Floating Hearts & Gesture HUDs */}
-          <FloatingHearts hearts={hearts} />
-          <SpeedBoostHUD visible={isSpeedBoosting} rate={2.0} />
+          <FloatingHearts hearts={gestures.hearts} />
+          <SpeedBoostHUD visible={gestures.isSpeedBoosting} rate={2.0} />
           <VerticalSliderHUD
-            visible={isAdjustingBrightness}
+            visible={gestures.isAdjustingBrightness}
             type="brightness"
-            value={brightness}
+            value={gestures.brightness}
           />
           <VerticalSliderHUD
-            visible={isAdjustingVolume}
+            visible={gestures.isAdjustingVolume}
             type="volume"
-            value={volume}
+            value={gestures.volume}
             isMuted={isMuted}
           />
           <SeekHUD
-            visible={Boolean(seekHUD?.visible)}
-            targetTime={seekHUD?.targetTime ?? 0}
+            visible={Boolean(gestures.seekHUD?.visible)}
+            targetTime={gestures.seekHUD?.targetTime ?? 0}
             duration={duration}
-            deltaSeconds={seekHUD?.deltaSeconds ?? 0}
+            deltaSeconds={gestures.seekHUD?.deltaSeconds ?? 0}
           />
           <SwipePeekIndicator
-            dragDeltaY={dragDeltaY}
+            dragDeltaY={gestures.dragDeltaY}
             currentEpisode={episode.number}
             totalEpisodes={drama.episodes.length}
             nextEpisodeTitle={nextEpisode?.title}
@@ -2198,14 +1459,14 @@ export function TheaterPlayer({
             }`}
           />
 
-          {/* Stage Tap Surface (Mouse Click + Center Play Indicator when paused) */}
+          {/* Stage Tap Surface */}
           <div
             role="button"
             tabIndex={0}
             aria-label={isPlaying ? '暂停播放' : '继续播放'}
-            onClick={handleStageMouseClick}
+            onClick={gestures.handleStageMouseClick}
             onDoubleClick={() => {
-              if (Date.now() - lastTouchHandledAtRef.current < 600) return;
+              if (Date.now() - gestures.lastTouchHandledAtRef.current < 600) return;
               void toggleFullscreen();
             }}
             onKeyDown={(e) => {
@@ -2225,7 +1486,7 @@ export function TheaterPlayer({
             )}
           </div>
 
-          {/* Prominent One-Tap Fullscreen CTA anchored beneath horizontal videos in portrait */}
+          {/* One-Tap Fullscreen CTA anchored beneath horizontal videos in portrait */}
           {isCompactPortrait && isLandscapeMedia && !streamError && !isCleanMode && (
             <div
               data-no-gesture="true"
@@ -2265,59 +1526,21 @@ export function TheaterPlayer({
 
           {/* Stream Error Recovery Overlay */}
           {streamError && (
-            <div
-              data-no-gesture="true"
-              className="absolute inset-0 z-30 flex items-center justify-center bg-black/80 backdrop-blur-md p-6"
-            >
-              <div className="max-w-xs w-full rounded-2xl bg-[#14161D] border border-white/10 p-5 text-center space-y-4 shadow-2xl">
-                <div className="w-10 h-10 rounded-full bg-amber-500/15 text-amber-400 mx-auto flex items-center justify-center">
-                  <Film className="w-5 h-5" aria-hidden="true" />
-                </div>
-                <div className="space-y-1">
-                  <h4 className="text-sm font-semibold text-white">视频加载受阻</h4>
-                  <p className="text-xs text-slate-300 leading-relaxed">
-                    {streamError}
-                  </p>
-                </div>
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStreamError(null);
-                      setRetryToken((n) => n + 1);
-                    }}
-                    className="min-h-[44px] w-full rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0B0C10] text-xs font-semibold inline-flex items-center justify-center gap-2 transition-colors"
-                  >
-                    <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
-                    <span>重试播放</span>
-                  </button>
-                  {onOpenLineSelector && (
-                    <button
-                      type="button"
-                      onClick={onOpenLineSelector}
-                      className="min-h-[42px] w-full rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-amber-300 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors"
-                    >
-                      <Wifi className="w-3.5 h-3.5" aria-hidden="true" />
-                      <span>切换极速线路</span>
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setStreamError(null);
-                      setUseFallbackPlayback(true);
-                      onNotify('已切换至剧照预览模式');
-                    }}
-                    className="min-h-[40px] w-full rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-slate-300 text-xs font-medium inline-flex items-center justify-center transition-colors"
-                  >
-                    <span>使用剧照预览播放</span>
-                  </button>
-                </div>
-              </div>
-            </div>
+            <StreamErrorOverlay
+              message={streamError}
+              currentLineLabel={currentLineLabel}
+              isRetrying={isRetryingStream}
+              onRetry={triggerManualRetry}
+              onSwitchLine={handleOpenLineSelectorAction}
+              onUseStoryboardFallback={() => {
+                setStreamError(null);
+                setUseFallbackPlayback(true);
+                onNotify('已切换至剧照预览模式');
+              }}
+            />
           )}
 
-          {/* Top Bar inside Stage (Safe-area aware in both portrait & 90deg rotated landscape) */}
+          {/* Top Bar inside Stage */}
           <div
             data-no-gesture="true"
             className={`absolute top-0 inset-x-0 z-20 transition-opacity duration-200 ${
@@ -2358,10 +1581,7 @@ export function TheaterPlayer({
                         <span aria-hidden="true">·</span>
                         <button
                           type="button"
-                          onClick={() => {
-                            setUseFallbackPlayback(false);
-                            setRetryToken((n) => n + 1);
-                          }}
+                          onClick={triggerManualRetry}
                           className="text-amber-300 underline underline-offset-2"
                         >
                           预览模式(重试)
@@ -2373,7 +1593,6 @@ export function TheaterPlayer({
               </div>
 
               <div className="flex items-center gap-1 shrink-0">
-                {/* Desktop / Landscape quick prev-next buttons */}
                 <button
                   type="button"
                   onClick={handlePrevEpisodeOrDrama}
@@ -2415,7 +1634,7 @@ export function TheaterPlayer({
             </div>
           </div>
 
-          {/* Right-Edge Ergonomic Thumb Rail (Portrait Only: 4 clean actions) */}
+          {/* Right-Edge Ergonomic Thumb Rail (Portrait Only) */}
           {isCompactPortrait && (
             <div
               data-no-gesture="true"
@@ -2496,7 +1715,7 @@ export function TheaterPlayer({
             </div>
           )}
 
-          {/* Bottom Info + Scrubber + Iconic HongGuo Episode Bar (Portrait) OR Wide Controls (Landscape/Fullscreen) */}
+          {/* Bottom Info + Scrubber + Episode Strip */}
           <div
             data-no-gesture="true"
             className={`absolute bottom-0 inset-x-0 z-20 pt-2 space-y-1.5 ${
@@ -2547,7 +1766,6 @@ export function TheaterPlayer({
               isRotated90={isRotatedMobileLandscape}
             />
 
-            {/* Portrait HongGuo Bottom Strip: Full-Width Episode Trigger + Quick Speed Toggle */}
             {isCompactPortrait ? (
               <div
                 className={`flex items-center gap-2 transition-opacity duration-200 ${
@@ -2584,7 +1802,6 @@ export function TheaterPlayer({
                 </button>
               </div>
             ) : (
-              /* Landscape / Fullscreen Wide Control Strip */
               <div
                 className={`flex items-center justify-between gap-2 pt-0.5 transition-opacity duration-200 ${
                   isControlsVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
@@ -2725,215 +1942,61 @@ export function TheaterPlayer({
             </div>
           )}
 
-          {/* Single-Handed "More Settings" Bottom Sheet (Houses Quality, Speed, Subtitles, Landscape, Fit, Line) */}
-          {showMoreSheet && (
-            <div
-              data-no-gesture="true"
-              className="absolute inset-0 z-40 flex items-end justify-center bg-black/65 backdrop-blur-sm"
-              onClick={() => setShowMoreSheet(false)}
-            >
-              <div
-                role="dialog"
-                aria-modal="true"
-                aria-label="更多播放设置"
-                onClick={(e) => e.stopPropagation()}
-                className={`animate-sheet-up w-full max-w-xl rounded-t-3xl bg-[#14161D] border-t border-white/15 px-5 pt-2.5 space-y-5 shadow-2xl max-h-[88%] overflow-y-auto no-scrollbar ${
-                  isRotatedMobileLandscape
-                    ? 'pb-5'
-                    : 'pb-[calc(env(safe-area-inset-bottom,0px)+20px)]'
-                }`}
-              >
-                <div className="w-10 h-1 rounded-full bg-white/20 mx-auto" />
-
-                <div className="flex items-center justify-between">
-                  <h3 className="text-base font-bold text-white">播放设置</h3>
-                  <button
-                    type="button"
-                    onClick={() => setShowMoreSheet(false)}
-                    aria-label="关闭设置"
-                    className="min-h-[44px] min-w-[44px] -mr-2 flex items-center justify-center rounded-xl text-slate-400 hover:text-white"
-                  >
-                    <X className="w-5 h-5" aria-hidden="true" />
-                  </button>
-                </div>
-
-                {/* Playback Speed */}
-                <div className="space-y-2">
-                  <div className="flex items-center gap-1.5 text-xs text-slate-400">
-                    <Gauge className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
-                    <span>播放倍速</span>
-                  </div>
-                  <div className="grid grid-cols-5 gap-2">
-                    {PLAYBACK_RATES.map((rate) => (
-                      <button
-                        key={rate}
-                        type="button"
-                        onClick={() => {
-                          setPlaybackRate(rate);
-                          onNotify(`已切换为 ${rate}x 倍速`);
-                        }}
-                        className={`min-h-[42px] rounded-xl text-xs font-mono tabular-nums font-semibold transition-colors ${
-                          playbackRate === rate
-                            ? 'bg-amber-500 text-[#0B0C10]'
-                            : 'bg-[#1D202A] text-slate-200 hover:bg-white/10'
-                        }`}
-                      >
-                        {rate}x
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Video Quality */}
-                <div className="space-y-2">
-                  <div className="flex items-center gap-1.5 text-xs text-slate-400">
-                    <Layers className="w-3.5 h-3.5 text-amber-400" aria-hidden="true" />
-                    <span>画质清晰度</span>
-                  </div>
-                  <div className="grid grid-cols-4 gap-2">
-                    {QUALITY_OPTIONS.map((opt) => (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        onClick={() => {
-                          onChangeQuality(opt.value);
-                          onNotify(`清晰度已设为 ${opt.label}`);
-                        }}
-                        className={`min-h-[42px] rounded-xl text-xs font-medium transition-colors ${
-                          preferredQuality === opt.value
-                            ? 'bg-amber-500 text-[#0B0C10] font-bold'
-                            : 'bg-[#1D202A] text-slate-200 hover:bg-white/10'
-                        }`}
-                      >
-                        {opt.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Quick Toggles Grid */}
-                <div className="grid grid-cols-3 gap-2.5 pt-1">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = !autoAdvance;
-                      setAutoAdvance(next);
-                      onNotify(next ? '自动连播已开启' : '自动连播已关闭');
-                    }}
-                    className={`min-h-[58px] px-2 rounded-2xl flex flex-col items-center justify-center gap-1 text-xs transition-colors border ${
-                      autoAdvance
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 font-semibold'
-                        : 'bg-[#1D202A] border-transparent text-slate-300'
-                    }`}
-                  >
-                    <Play className="w-4 h-4" aria-hidden="true" />
-                    <span>{autoAdvance ? '连播：开' : '连播：关'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = !subtitlesEnabled;
-                      setSubtitlesEnabled(next);
-                      onNotify(next ? '字幕已开启' : '字幕已关闭');
-                    }}
-                    className={`min-h-[58px] px-2 rounded-2xl flex flex-col items-center justify-center gap-1 text-xs transition-colors border ${
-                      subtitlesEnabled
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 font-semibold'
-                        : 'bg-[#1D202A] border-transparent text-slate-300'
-                    }`}
-                  >
-                    <Captions className="w-4 h-4" aria-hidden="true" />
-                    <span>{subtitlesEnabled ? '字幕：开' : '字幕：关'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setIsMuted((m) => !m)}
-                    className={`min-h-[58px] px-2 rounded-2xl flex flex-col items-center justify-center gap-1 text-xs transition-colors border ${
-                      isMuted
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 font-semibold'
-                        : 'bg-[#1D202A] border-transparent text-slate-300'
-                    }`}
-                  >
-                    {isMuted ? (
-                      <VolumeX className="w-4 h-4" aria-hidden="true" />
-                    ) : (
-                      <Volume2 className="w-4 h-4" aria-hidden="true" />
-                    )}
-                    <span>{isMuted ? '已静音' : '声音开启'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => void toggleLandscape()}
-                    className={`min-h-[58px] px-2 rounded-2xl flex flex-col items-center justify-center gap-1 text-xs transition-colors border ${
-                      effectiveLandscape
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 font-semibold'
-                        : 'bg-[#1D202A] border-transparent text-slate-300'
-                    }`}
-                  >
-                    <RotateCw className="w-4 h-4" aria-hidden="true" />
-                    <span>{effectiveLandscape ? '恢复竖屏' : '横屏影院'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const nextFit: FitMode =
-                        fitMode === 'auto'
-                          ? 'contain'
-                          : fitMode === 'contain'
-                            ? 'cover'
-                            : 'auto';
-                      setFitMode(nextFit);
-                      onNotify(
-                        nextFit === 'auto'
-                          ? '画面：智能适配（横屏完整 / 竖屏铺满）'
-                          : nextFit === 'contain'
-                            ? '画面：完整显示'
-                            : '画面：铺满屏幕'
-                      );
-                    }}
-                    className={`min-h-[58px] px-2 rounded-2xl flex flex-col items-center justify-center gap-1 text-xs transition-colors border ${
-                      fitMode !== 'auto'
-                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300 font-semibold'
-                        : 'bg-[#1D202A] border-transparent text-slate-200 hover:bg-white/10'
-                    }`}
-                  >
-                    <Ratio className="w-4 h-4 text-amber-400" aria-hidden="true" />
-                    <span>
-                      {fitMode === 'auto'
-                        ? '画面：智能'
-                        : fitMode === 'contain'
-                          ? '画面：完整'
-                          : '画面：铺满'}
-                    </span>
-                  </button>
-
-                  {onOpenLineSelector && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowMoreSheet(false);
-                        onOpenLineSelector();
-                      }}
-                      className="min-h-[58px] px-2 rounded-2xl bg-[#1D202A] text-slate-200 flex flex-col items-center justify-center gap-1 text-xs transition-colors hover:bg-white/10"
-                    >
-                      <Wifi className="w-4 h-4 text-amber-400" aria-hidden="true" />
-                      <span className="truncate max-w-full">
-                        {currentLineLabel ? `换线(${currentLineLabel})` : '切换线路'}
-                      </span>
-                    </button>
-                  )}
-                </div>
-
-                <p className="text-[11px] text-slate-500 text-center">
-                  手势提示：全屏上下滑切集 · 单击暂停 · 双击点赞 · 长按 2x 倍速
-                </p>
-              </div>
-            </div>
-          )}
+          {/* More Playback Settings Sheet */}
+          <PlayerMoreSheet
+            visible={showMoreSheet}
+            isRotatedMobileLandscape={isRotatedMobileLandscape}
+            playbackRate={playbackRate}
+            preferredQuality={preferredQuality}
+            autoAdvance={autoAdvance}
+            subtitlesEnabled={subtitlesEnabled}
+            isMuted={isMuted}
+            effectiveLandscape={effectiveLandscape}
+            fitMode={fitMode}
+            currentLineLabel={currentLineLabel}
+            onClose={() => setShowMoreSheet(false)}
+            onSelectRate={(rate) => {
+              setPlaybackRate(rate);
+              onNotify(`已切换为 ${rate}x 倍速`);
+            }}
+            onChangeQuality={(quality) => {
+              onChangeQuality(quality);
+              const label =
+                quality === 'auto'
+                  ? '自动'
+                  : quality.toUpperCase();
+              onNotify(`清晰度已设为 ${label}`);
+            }}
+            onToggleAutoAdvance={() => {
+              const next = !autoAdvance;
+              setAutoAdvance(next);
+              onNotify(next ? '自动连播已开启' : '自动连播已关闭');
+            }}
+            onToggleSubtitles={() => {
+              const next = !subtitlesEnabled;
+              setSubtitlesEnabled(next);
+              onNotify(next ? '字幕已开启' : '字幕已关闭');
+            }}
+            onToggleMute={() => setIsMuted((m) => !m)}
+            onToggleLandscape={() => void toggleLandscape()}
+            onCycleFitMode={() => {
+              const nextFit: FitMode =
+                fitMode === 'auto'
+                  ? 'contain'
+                  : fitMode === 'contain'
+                    ? 'cover'
+                    : 'auto';
+              setFitMode(nextFit);
+              onNotify(
+                nextFit === 'auto'
+                  ? '画面：智能适配（横屏完整 / 竖屏铺满）'
+                  : nextFit === 'contain'
+                    ? '画面：完整显示'
+                    : '画面：铺满屏幕'
+              );
+            }}
+            onOpenLineSelector={onOpenLineSelector}
+          />
         </div>
 
         {/* Desktop Side Panel (Vertical Mode) OR Wide Strip Below Stage (Desktop Landscape) */}

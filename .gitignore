@@ -19,6 +19,14 @@ dist
 dist-ssr
 *.local
 
+# Android release signing secrets & build outputs
+*.keystore
+*.jks
+android/keystore.properties
+keystore.properties
+*.apk
+*.aab
+
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json

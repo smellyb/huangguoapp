@@ -1,53 +1,48 @@
 # Project-specific R8 / ProGuard rules for Huangguo Drama (com.huangguo.app)
-# See http://developer.android.com/guide/developing/tools/proguard.html
 
-# Preserve stack trace line numbers & reflection attributes
 -keepattributes SourceFile,LineNumberTable,*Annotation*,Signature,InnerClasses,EnclosingMethod
 -renamesourcefileattribute SourceFile
 
-# App entry point & native plugins
+-keep class com.huangguo.app.HuangguoApplication { *; }
 -keep class com.huangguo.app.MainActivity { *; }
--keep class com.huangguo.app.plugins.** { *; }
+-keep class com.huangguo.app.player.** { *; }
 
-# Capacitor Bridge & Plugins (called via reflection from JS bridge)
--keep @com.getcapacitor.annotation.CapacitorPlugin public class * {
-    @com.getcapacitor.annotation.PermissionCallback <methods>;
-    @com.getcapacitor.annotation.ActivityCallback <methods>;
-    @com.getcapacitor.annotation.Permission <methods>;
-    @com.getcapacitor.PluginMethod public <methods>;
+# Kotlinx Serialization
+-keepattributes *Annotation*, InnerClasses
+-dontnote kotlinx.serialization.AnnotationsKt
+-keepclassmembers class kotlinx.serialization.json.** {
+    *** Companion;
 }
--keep public class * extends com.getcapacitor.Plugin { *; }
--keep @interface com.getcapacitor.annotation.** { *; }
--keep @interface com.getcapacitor.PluginMethod { *; }
--keep class com.getcapacitor.** { *; }
-
-# WebView JS interfaces
--keepclassmembers class * {
-    @android.webkit.JavascriptInterface <methods>;
+-keepclasseswithmembers class kotlinx.serialization.json.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep,includedescriptorclasses class com.huangguo.app.**$$serializer { *; }
+-keepclassmembers class com.huangguo.app.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.huangguo.app.** {
+    kotlinx.serialization.KSerializer serializer(...);
 }
 
-# Gson & JSON serialization safety
--keep class com.google.gson.** { *; }
--keepclassmembers class * {
-    @com.google.gson.annotations.SerializedName <fields>;
-}
--keep class org.json.** { *; }
+# Coroutines
+-dontwarn kotlinx.coroutines.**
 
-# AndroidX Media3 (ExoPlayer 1.5.1, HLS, OkHttp DataSource, UI, SimpleCache)
+# Room
+-keep class * extends androidx.room.RoomDatabase
+-dontwarn androidx.room.paging.**
+
+# AndroidX Media3 (ExoPlayer 1.5.1, HLS, OkHttp DataSource, UI, Download, SimpleCache)
 -keep class androidx.media3.common.** { *; }
 -keep class androidx.media3.exoplayer.** { *; }
 -keep class androidx.media3.datasource.** { *; }
 -keep class androidx.media3.database.** { *; }
--keep class androidx.media3.ui.** {
-    public <init>(android.content.Context);
-    public <init>(android.content.Context, android.util.AttributeSet);
-    public <init>(android.content.Context, android.util.AttributeSet, int);
-    *;
-}
+-keep class androidx.media3.ui.** { *; }
 -keepclassmembers class * implements androidx.media3.common.Player$Listener { *; }
+-keepclassmembers class * implements androidx.media3.exoplayer.offline.DownloadManager$Listener { *; }
 
-# OkHttp / Okio optional platform warnings
+# OkHttp / Okio / Coil
 -dontwarn okhttp3.**
 -dontwarn okio.**
+-dontwarn coil3.**
 -dontwarn javax.annotation.**
 -dontwarn org.codehaus.mojo.animal_sniffer.IgnoreJRERequirement

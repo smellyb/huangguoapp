@@ -69,7 +69,7 @@ export interface TagCatalogResult {
 
 export type RankingType = 'hot' | 'recommend' | 'potential' | 'new' | 'comic';
 
-export type AppTab = 'discover' | 'theater' | 'search' | 'profile';
+export type AppTab = 'discover' | 'following' | 'theater' | 'search' | 'profile';
 
 export type PlaybackRate = 0.75 | 1 | 1.25 | 1.5 | 2;
 

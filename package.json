@@ -8,6 +8,7 @@
     "build": "vite build",
     "preview": "vite preview --port=3000 --host=0.0.0.0",
     "lint": "tsc --noEmit",
+    "test": "node --test scripts/player-regression.test.mjs",
     "cap:sync": "vite build && cap sync",
     "cap:build:android": "vite build && cap sync android && node -e \"require('child_process').execFileSync(process.platform==='win32'?'cmd.exe':'./gradlew',process.platform==='win32'?['/c','gradlew.bat','assembleDebug']:['assembleDebug'],{cwd:'android',stdio:'inherit'})\"",
     "cap:build:android:release": "vite build && cap sync android && node -e \"require('child_process').execFileSync(process.platform==='win32'?'cmd.exe':'./gradlew',process.platform==='win32'?['/c','gradlew.bat','assembleRelease']:['assembleRelease'],{cwd:'android',stdio:'inherit'})\"",

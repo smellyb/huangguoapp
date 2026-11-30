@@ -179,6 +179,9 @@ export function TheaterPlayer({
   });
   const [playerReloadToken, setPlayerReloadToken] = useState(0);
   const [isRetryingStream, setIsRetryingStream] = useState(false);
+  const [isResolvingStream, setIsResolvingStream] = useState(false);
+  const handledRefreshRef = useRef(0);
+  const recoveryPositionRef = useRef<{ key: string; seconds: number } | null>(null);
   const [useFallbackPlayback, setUseFallbackPlayback] = useState(false);
 
   useEffect(() => {
@@ -248,15 +251,17 @@ export function TheaterPlayer({
     const isExplicitRefreshForCurrent =
       fetchRequest.key === episodeKey &&
       fetchRequest.forceRefresh &&
-      fetchRequest.nonce > 0;
+      fetchRequest.nonce > handledRefreshRef.current;
 
     if (!isExplicitRefreshForCurrent && (currentOverride?.streamUrl || propHlsUrl)) {
       setStreamError(null);
       setIsRetryingStream(false);
+      setIsResolvingStream(false);
       return;
     }
 
     if (!apiBaseUrl) {
+      setIsResolvingStream(false);
       setIsRetryingStream(false);
       if (isExplicitRefreshForCurrent && !episode.videoUrl) {
         setStreamError('当前为离线演示线路，请切换在线线路或使用剧照预览播放。');
@@ -265,10 +270,20 @@ export function TheaterPlayer({
     }
 
     setIsBuffering(true);
+    setIsResolvingStream(true);
     setStreamError(null);
     if (isExplicitRefreshForCurrent) {
+      handledRefreshRef.current = fetchRequest.nonce;
       setIsRetryingStream(true);
     }
+
+    const timeout = window.setTimeout(() => {
+      active = false;
+      setIsResolvingStream(false);
+      setIsBuffering(false);
+      setIsRetryingStream(false);
+      setStreamError('获取播放地址超时，请重试或切换线路。');
+    }, 12_000);
 
     const requestPlayback = fetchEpisodePlayback as FetchEpisodePlaybackWithOptions;
     requestPlayback(
@@ -281,16 +296,7 @@ export function TheaterPlayer({
         if (!active) return;
         if (info?.streamUrl) {
           const freshUrl = info.streamUrl;
-          // For automatic expiry recovery, avoid looping on the exact same failed URL
-          if (
-            !fetchRequest.manual &&
-            fetchRequest.failedUrl &&
-            freshUrl === fetchRequest.failedUrl
-          ) {
-            setStreamError('播放地址刷新后仍未更新，建议切换其他线路或稍后重试。');
-            return;
-          }
-
+          // A refreshed credential may be different even when the URL stays the same.
           invalidatedUrlsRef.current.delete(freshUrl);
           setStreamOverrides((prev) => ({
             ...prev,
@@ -313,14 +319,17 @@ export function TheaterPlayer({
         setStreamError(`视频流解析受阻（${msg}），建议重试或切换极速线路。`);
       })
       .finally(() => {
+        window.clearTimeout(timeout);
         if (active) {
           setIsBuffering(false);
+          setIsResolvingStream(false);
           setIsRetryingStream(false);
         }
       });
 
     return () => {
       active = false;
+      window.clearTimeout(timeout);
     };
   }, [
     apiBaseUrl,
@@ -334,6 +343,7 @@ export function TheaterPlayer({
   ]);
 
   const triggerManualRetry = useCallback(() => {
+    recoveryPositionRef.current = { key: episodeKey, seconds: currentTimeRef.current };
     const failedUrl = activeHlsUrl || episode.videoUrl;
     if (failedUrl) {
       invalidatedUrlsRef.current.add(failedUrl);
@@ -374,6 +384,7 @@ export function TheaterPlayer({
       const refreshCount = autoRefreshCountRef.current[episodeKey] ?? 0;
 
       if (apiBaseUrl && isAuthExpired && refreshCount < 1) {
+        recoveryPositionRef.current = { key: episodeKey, seconds: currentTimeRef.current };
         autoRefreshCountRef.current[episodeKey] = refreshCount + 1;
         if (failedUrl) {
           invalidatedUrlsRef.current.add(failedUrl);
@@ -508,7 +519,13 @@ export function TheaterPlayer({
     effectiveLandscape &&
     (isCapacitor || window.innerWidth <= 1024 || isDeviceLandscape || isFullscreen);
   const isImmersiveOverlay =
-    isFullscreen || isRotatedMobileLandscape || isDeviceLandscape;
+    isFullscreen || isImmersiveLandscape || isRotatedMobileLandscape || isDeviceLandscape;
+
+  useEffect(() => {
+    if (!useNativeMedia3) return;
+    void Media3Player.setImmersive({ enabled: isFullscreen || effectiveLandscape })
+      .catch((error) => console.warn('Unable to update player system bars', error));
+  }, [useNativeMedia3, isFullscreen, effectiveLandscape]);
 
   const isLandscapeMedia = mediaAspectRatio !== null && mediaAspectRatio > 1.05;
   const effectiveFit: 'contain' | 'cover' =
@@ -537,18 +554,16 @@ export function TheaterPlayer({
 
     if (
       (effectiveLandscape || isFullscreen) &&
-      isPlaying &&
       !showEpisodeSheet &&
       !showMoreSheet
     ) {
       hudTimerRef.current = window.setTimeout(() => {
         setHudVisible(false);
-      }, 3200);
+      }, 2600);
     }
   }, [
     effectiveLandscape,
     isFullscreen,
-    isPlaying,
     showEpisodeSheet,
     showMoreSheet,
   ]);
@@ -556,7 +571,6 @@ export function TheaterPlayer({
   useEffect(() => {
     if (
       (!effectiveLandscape && !isFullscreen) ||
-      !isPlaying ||
       showEpisodeSheet ||
       showMoreSheet
     ) {
@@ -578,7 +592,6 @@ export function TheaterPlayer({
   }, [
     effectiveLandscape,
     isFullscreen,
-    isPlaying,
     pokeHud,
     showEpisodeSheet,
     showMoreSheet,
@@ -589,6 +602,11 @@ export function TheaterPlayer({
 
     if (isFullscreen) {
       landscapeUsedFullscreenRef.current = false;
+      if (isNativeMedia3Available()) {
+        setIsLandscape(false);
+        await Media3Player.setOrientation({ orientation: 'portrait' }).catch(() => undefined);
+        await Media3Player.setImmersive({ enabled: false }).catch(() => undefined);
+      }
       if (document.fullscreenElement) {
         await document.exitFullscreen().catch(() => undefined);
       }
@@ -605,8 +623,11 @@ export function TheaterPlayer({
     }
 
     setIsFullscreen(true);
+    if (isNativeMedia3Available()) {
+      await Media3Player.setImmersive({ enabled: true }).catch(() => undefined);
+    }
     onPushHistoryLayer?.('fullscreen');
-    if (stageRef.current?.requestFullscreen) {
+    if (!useNativeMedia3 && stageRef.current?.requestFullscreen) {
       try {
         await stageRef.current.requestFullscreen();
       } catch {
@@ -614,7 +635,7 @@ export function TheaterPlayer({
       }
     }
     onNotify('已进入全屏模式');
-  }, [isFullscreen, onNotify, onPushHistoryLayer]);
+  }, [isFullscreen, onNotify, onPushHistoryLayer, useNativeMedia3]);
 
   const toggleLandscape = useCallback(async () => {
     setShowMoreSheet(false);
@@ -628,13 +649,17 @@ export function TheaterPlayer({
 
     if (next) {
       setIsLandscape(true);
+      if (isNativeMedia3Available()) {
+        setIsFullscreen(true);
+      }
       onPushHistoryLayer?.('landscape');
 
       if (isNativeMedia3Available()) {
         try {
           await Media3Player.setOrientation({ orientation: 'landscape' });
+          await Media3Player.setImmersive({ enabled: true });
         } catch (e) {
-          console.warn('Native orientation lock failed', e);
+          console.warn('Native landscape/immersive mode failed', e);
         }
       } else if (isPortraitMobile) {
         let enteredNativeFs = false;
@@ -681,8 +706,9 @@ export function TheaterPlayer({
       if (isNativeMedia3Available()) {
         try {
           await Media3Player.setOrientation({ orientation: 'portrait' });
+          await Media3Player.setImmersive({ enabled: false });
         } catch (e) {
-          console.warn('Native orientation reset failed', e);
+          console.warn('Native portrait/system-bar reset failed', e);
         }
       }
       try {
@@ -787,8 +813,6 @@ export function TheaterPlayer({
   }, [
     drama.id,
     episode.number,
-    episode.durationSeconds,
-    hasExternalStream,
     initialTimeSeconds,
     onRecordProgress,
   ]);
@@ -812,18 +836,7 @@ export function TheaterPlayer({
   const handleNextEpisodeOrDrama = useCallback(() => {
     if (nextEpisode) {
       if (useNativeMedia3) {
-        const nextKey = `${drama.id}:${nextEpisode.number}`;
-        const nextStream =
-          streamOverrides[nextKey]?.streamUrl ||
-          nextEpisode.hlsUrl ||
-          nextEpisode.videoUrl;
-        if (nextStream) {
-          Media3Player.switchToNext({ streamUrl: nextStream, autoPlay: true }).catch(
-            () => null
-          );
-        } else {
-          Media3Player.vibrate({ type: 'light' }).catch(() => null);
-        }
+        Media3Player.vibrate({ type: 'light' }).catch(() => null);
       }
       onSelectDramaEpisode(drama.id, nextEpisode.number, 0);
       onNotify(`第 ${nextEpisode.number} 集`);
@@ -845,7 +858,6 @@ export function TheaterPlayer({
     nextEpisode,
     onNotify,
     onSelectDramaEpisode,
-    streamOverrides,
     useNativeMedia3,
   ]);
 
@@ -890,13 +902,7 @@ export function TheaterPlayer({
   const togglePlayPause = useCallback(() => {
     setIsPlaying((prev) => {
       const next = !prev;
-      if (useNativeMedia3) {
-        if (next) {
-          Media3Player.play().catch(() => null);
-        } else {
-          Media3Player.pause().catch(() => null);
-        }
-      } else if (!next) {
+      if (!next) {
         onRecordProgress(
           drama.id,
           episode.number,
@@ -942,8 +948,11 @@ export function TheaterPlayer({
     onToggleLandscape: () => void toggleLandscape(),
     onCloseMoreSheet: () => setShowMoreSheet(false),
     onCloseEpisodeSheet: () => setShowEpisodeSheet(false),
-    onExitFullscreenState: () => setIsFullscreen(false),
-    onExitLandscapeState: () => setIsLandscape(false),
+    onExitFullscreenState: () => {
+      if (isLandscape) void toggleLandscape();
+      else void toggleFullscreen();
+    },
+    onExitLandscapeState: () => void toggleLandscape(),
     onSetMuted: setIsMuted,
     onNotify,
   });
@@ -956,7 +965,8 @@ export function TheaterPlayer({
     dramaId: drama.id,
     episodeNumber: episode.number,
     durationSeconds: episode.durationSeconds,
-    initialTimeSeconds,
+    initialTimeSeconds: recoveryPositionRef.current?.key === episodeKey
+      ? recoveryPositionRef.current.seconds : initialTimeSeconds,
     isPlaying,
     playbackRate,
     isSpeedBoosting: gestures.isSpeedBoosting,
@@ -991,7 +1001,8 @@ export function TheaterPlayer({
     hlsUrl: activeHlsUrl,
     mp4Url: episode.videoUrl,
     cdn: activeCdn,
-    initialTimeSeconds,
+    initialTimeSeconds: recoveryPositionRef.current?.key === episodeKey
+      ? recoveryPositionRef.current.seconds : initialTimeSeconds,
     preferredQuality,
     isPlaying,
     playbackRate,
@@ -1027,7 +1038,7 @@ export function TheaterPlayer({
 
   // Built-in GPU storyboard playback clock
   useEffect(() => {
-    if (hasExternalStream || !isPlaying) return;
+    if (hasExternalStream || !isPlaying || (apiBaseUrl && !useFallbackPlayback)) return;
 
     const effectiveRate = gestures.isSpeedBoosting ? 2.0 : playbackRate;
     const intervalMs = 250;
@@ -1058,6 +1069,8 @@ export function TheaterPlayer({
     gestures.isSpeedBoosting,
     handleNextEpisodeOrDrama,
     hasExternalStream,
+    apiBaseUrl,
+    useFallbackPlayback,
     isPlaying,
     onRecordProgress,
     playbackRate,
@@ -1508,7 +1521,7 @@ export function TheaterPlayer({
           )}
 
           {/* Buffering Indicator */}
-          {isBuffering && !streamError && (
+          {(isBuffering || isResolvingStream) && !streamError && (
             <div
               className={`absolute inset-0 z-20 flex items-center justify-center pointer-events-none ${
                 shouldLiftLandscapeMedia ? 'pb-[12%]' : ''

@@ -1,36 +1,43 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 
 export interface InitPlayerOptions {
+  sessionId: string;
   streamUrl: string;
   autoPlay?: boolean;
+  forceReload?: boolean;
   startSeconds?: number;
   headers?: Record<string, string>;
   resizeMode?: 'fit' | 'zoom' | 'fill';
 }
 
-export interface PlaybackStateEvent {
+export interface PlayerEventContext {
+  sessionId?: string;
+}
+
+export interface PlaybackStateEvent extends PlayerEventContext {
   state: 'idle' | 'buffering' | 'ready' | 'ended';
   slot?: number;
   reason?: string;
 }
 
-export interface IsPlayingEvent {
+export interface IsPlayingEvent extends PlayerEventContext {
   isPlaying: boolean;
+  playWhenReady: boolean;
 }
 
-export interface TimeUpdateEvent {
+export interface TimeUpdateEvent extends PlayerEventContext {
   currentTime: number;
   duration: number;
   bufferedPosition: number;
   activeSlot?: number;
 }
 
-export interface VideoSizeEvent {
+export interface VideoSizeEvent extends PlayerEventContext {
   width: number;
   height: number;
 }
 
-export interface PlayerErrorEvent {
+export interface PlayerErrorEvent extends PlayerEventContext {
   message: string;
   errorCode: number;
   errorCodeName?: string;
@@ -40,7 +47,7 @@ export interface PlayerErrorEvent {
   hint?: 'token_expired' | 'http_error' | 'network_error' | 'source_error' | string;
 }
 
-export interface PlayerLifecycleEvent {
+export interface PlayerLifecycleEvent extends PlayerEventContext {
   state:
     | 'paused'
     | 'stopped'
@@ -59,6 +66,21 @@ export interface NextPreparedEvent {
   streamUrl: string;
 }
 
+export interface PlayerStateSnapshot extends PlayerEventContext {
+  initialized: boolean;
+  state: PlaybackStateEvent['state'];
+  isPlaying: boolean;
+  playWhenReady: boolean;
+  firstFrameRendered: boolean;
+  width: number;
+  height: number;
+  error?: PlayerErrorEvent;
+  currentTime: number;
+  duration: number;
+  bufferedPosition: number;
+  activeSlot: number;
+}
+
 export interface Media3PlayerPlugin {
   initPlayer(options: InitPlayerOptions): Promise<{ success: boolean; streamUrl: string }>;
   prepareNext(options: { streamUrl: string; headers?: Record<string, string> }): Promise<{ success: boolean; slot: number; streamUrl: string }>;
@@ -70,11 +92,18 @@ export interface Media3PlayerPlugin {
   setSpeed(options: { speed: number }): Promise<void>;
   setVolume(options: { volume: number }): Promise<void>;
   setResizeMode(options: { mode: 'fit' | 'zoom' | 'fill' }): Promise<void>;
-  preload(options: { streamUrl: string }): Promise<void>;
+  preload(options: { streamUrl: string; headers?: Record<string, string> }): Promise<void>;
   setVisibility(options: { visible: boolean }): Promise<void>;
+  setImmersive(options: { enabled: boolean }): Promise<void>;
   setOrientation(options: { orientation: 'landscape' | 'portrait' | 'sensor' | 'auto' }): Promise<void>;
   getOrientation(): Promise<{ orientation: 'landscape' | 'portrait' }>;
+  getPlayerState(): Promise<PlayerStateSnapshot>;
   destroy(): Promise<void>;
+
+  addListener(
+    eventName: 'firstFrameRendered',
+    listenerFunc: (event: PlayerEventContext) => void
+  ): Promise<PluginListenerHandle>;
 
   addListener(
     eventName: 'playbackStateChanged',
@@ -128,8 +157,22 @@ const Media3Player = registerPlugin<Media3PlayerPlugin>('Media3Player', {
     setResizeMode: async () => {},
     preload: async () => {},
     setVisibility: async () => {},
+    setImmersive: async () => {},
     setOrientation: async () => {},
     getOrientation: async () => ({ orientation: 'portrait' as const }),
+    getPlayerState: async () => ({
+      initialized: false,
+      state: 'idle' as const,
+      isPlaying: false,
+      playWhenReady: false,
+      firstFrameRendered: false,
+      width: 0,
+      height: 0,
+      currentTime: 0,
+      duration: 0,
+      bufferedPosition: 0,
+      activeSlot: 0,
+    }),
     destroy: async () => {},
     addListener: async () => ({ remove: async () => {} }),
     removeAllListeners: async () => {},

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App as CapApp } from '@capacitor/app';
-import { Clapperboard, Compass, Play, Search, User, Wifi } from 'lucide-react';
+import { Bookmark, Compass, Play, Search, User, Wifi } from 'lucide-react';
 import { DiscoverView } from './components/DiscoverView';
+import { FollowingView } from './components/FollowingView';
 import { LineSelectorModal } from './components/LineSelectorModal';
 import { ProfileView } from './components/ProfileView';
 import { SearchView } from './components/SearchView';
@@ -33,13 +34,14 @@ const DESKTOP_NAV_ITEMS: DesktopNavItem[] = [
   { id: 'nav-ranks', label: '排行榜', tab: 'discover', category: '排行榜' },
   { id: 'nav-blog', label: '博客 ▾', tab: 'discover', category: 'AI魔改' },
   { id: 'nav-path', label: '回家的路', action: 'line' },
+  { id: 'nav-following', label: '追剧', tab: 'following' },
   { id: 'nav-search', label: '搜索', tab: 'search' },
   { id: 'nav-profile', label: '我的', tab: 'profile' },
 ];
 
 const MOBILE_NAV_ITEMS: { id: AppTab; label: string; icon: typeof Compass }[] = [
   { id: 'discover', label: '首页', icon: Compass },
-  { id: 'theater', label: '剧场', icon: Clapperboard },
+  { id: 'following', label: '追剧', icon: Bookmark },
   { id: 'search', label: '搜索', icon: Search },
   { id: 'profile', label: '我的', icon: User },
 ];
@@ -173,28 +175,6 @@ export default function App() {
     } catch {
       // Ignore in restricted environments
     }
-  }, []);
-
-  useEffect(() => {
-    const onPopState = () => {
-      if (lineModalOpenRef.current) {
-        setIsLineModalOpen(false);
-        return;
-      }
-      if (overlayBackHandlerRef.current && overlayBackHandlerRef.current()) {
-        return;
-      }
-      if (activeTabRef.current === 'theater') {
-        setActiveTab(returnTabRef.current || 'discover');
-        return;
-      }
-      if (activeTabRef.current === 'search') {
-        setActiveTab('discover');
-      }
-    };
-
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
   const openLineModal = useCallback(() => {
@@ -418,7 +398,9 @@ export default function App() {
             : 0;
 
       if (activeTabRef.current !== 'theater') {
-        setReturnTab(activeTabRef.current);
+        const prevTab = activeTabRef.current;
+        setReturnTab(prevTab);
+        returnTabRef.current = prevTab;
         pushHistoryLayer('theater');
       }
 
@@ -433,11 +415,41 @@ export default function App() {
   );
 
   const exitTheater = useCallback(() => {
-    setActiveTab(returnTabRef.current || 'discover');
+    const targetTab =
+      returnTabRef.current && returnTabRef.current !== 'theater'
+        ? returnTabRef.current
+        : 'discover';
+    setActiveTab(targetTab);
     if (isNativeMedia3Available()) {
       Media3Player.setOrientation({ orientation: 'portrait' }).catch(() => null);
     }
   }, []);
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (lineModalOpenRef.current) {
+        setIsLineModalOpen(false);
+        return;
+      }
+      if (overlayBackHandlerRef.current && overlayBackHandlerRef.current()) {
+        return;
+      }
+      if (activeTabRef.current === 'theater') {
+        exitTheater();
+        return;
+      }
+      if (
+        activeTabRef.current === 'following' ||
+        activeTabRef.current === 'search' ||
+        activeTabRef.current === 'profile'
+      ) {
+        setActiveTab('discover');
+      }
+    };
+
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [exitTheater]);
 
   // Capacitor Android 原生硬件返回键多级优先级拦截调度
   useEffect(() => {
@@ -459,7 +471,7 @@ export default function App() {
         return;
       }
 
-      // 3. 非首页（搜索/排行榜/专题/我的）状态下返回发现主页
+      // 3. 非首页（追剧/搜索/我的）状态下返回发现主页
       if (activeTabRef.current !== 'discover') {
         setActiveTab('discover');
         return;
@@ -503,13 +515,31 @@ export default function App() {
     };
   }, [activeTab]);
 
-  const openSearchTab = useCallback(() => {
-    if (activeTabRef.current !== 'search') {
-      pushHistoryLayer('search');
-    }
-    setActiveTab('search');
-    window.scrollTo({ top: 0 });
-  }, [pushHistoryLayer]);
+  const openSecondaryTab = useCallback(
+    (tab: 'following' | 'search' | 'profile') => {
+      if (activeTabRef.current !== tab) {
+        pushHistoryLayer(tab);
+      }
+      setActiveTab(tab);
+      window.scrollTo({ top: 0 });
+    },
+    [pushHistoryLayer]
+  );
+
+  const openFollowingTab = useCallback(
+    () => openSecondaryTab('following'),
+    [openSecondaryTab]
+  );
+
+  const openSearchTab = useCallback(
+    () => openSecondaryTab('search'),
+    [openSecondaryTab]
+  );
+
+  const openProfileTab = useCallback(
+    () => openSecondaryTab('profile'),
+    [openSecondaryTab]
+  );
 
   const handleSelectDramaEpisode = useCallback(
     (dramaId: string, episodeNum: number, startSeconds = 0) => {
@@ -586,6 +616,7 @@ export default function App() {
       }`}
     >
       {/* Desktop Top Bar */}
+      {activeTab !== 'theater' && (
       <header className="hidden md:block sticky top-0 z-30 h-16 bg-[#0B0C10]/95 backdrop-blur-md border-b border-white/[0.08]">
         <div className="max-w-7xl mx-auto h-full px-6 lg:px-8 flex items-center justify-between gap-8">
           <button
@@ -617,6 +648,18 @@ export default function App() {
                   onClick={() => {
                     if (item.action === 'line') {
                       openLineModal();
+                      return;
+                    }
+                    if (item.tab === 'following') {
+                      openFollowingTab();
+                      return;
+                    }
+                    if (item.tab === 'search') {
+                      openSearchTab();
+                      return;
+                    }
+                    if (item.tab === 'profile') {
+                      openProfileTab();
                       return;
                     }
                     if (item.tab) {
@@ -661,6 +704,7 @@ export default function App() {
           </div>
         </div>
       </header>
+      )}
 
       {/* Mobile Compact Single-Row Top Bar (Hidden in immersive Theater & dedicated Search view) */}
       {activeTab !== 'theater' && activeTab !== 'search' && (
@@ -718,6 +762,23 @@ export default function App() {
             onOpenLineSelector={openLineModal}
             onPushHistoryLayer={pushHistoryLayer}
             overlayBackHandlerRef={overlayBackHandlerRef}
+          />
+        )}
+
+        {activeTab === 'following' && (
+          <FollowingView
+            dramas={allKnownDramas}
+            followedIds={state.followedIds}
+            followedItems={state.followedItems}
+            watchHistory={state.watchHistory}
+            onPlayDrama={(drama, ep, sec) => openTheater(drama, ep, sec)}
+            onToggleFollow={handleToggleFollow}
+            onEnsureDramaDetail={ensureDramaDetail}
+            onExploreDiscover={() => {
+              setActiveTab('discover');
+              setSelectedCategory('全部');
+              window.scrollTo({ top: 0 });
+            }}
           />
         )}
 
@@ -812,12 +873,16 @@ export default function App() {
                   key={item.id}
                   type="button"
                   onClick={() => {
-                    if (item.id === 'theater') {
-                      handleEnterTheaterQuick();
+                    if (item.id === 'following') {
+                      openFollowingTab();
                       return;
                     }
                     if (item.id === 'search') {
                       openSearchTab();
+                      return;
+                    }
+                    if (item.id === 'profile') {
+                      openProfileTab();
                       return;
                     }
                     setActiveTab(item.id);

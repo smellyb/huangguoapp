@@ -146,7 +146,10 @@ export async function preloadNextEpisode(
         if (nextEpisode.cdn?.app) {
           headers['x-cdn-app'] = nextEpisode.cdn.app;
         }
-        Media3Player.preload({ streamUrl: nextEpisode.hlsUrl }).catch(() => null);
+        Media3Player.preload({
+          streamUrl: nextEpisode.hlsUrl,
+          headers: Object.keys(headers).length > 0 ? headers : undefined,
+        }).catch(() => null);
         Media3Player.prepareNext({
           streamUrl: nextEpisode.hlsUrl,
           headers: Object.keys(headers).length > 0 ? headers : undefined,
@@ -167,7 +170,10 @@ export async function preloadNextEpisode(
         if (nextEpisode.cdn?.app) {
           headers['x-cdn-app'] = nextEpisode.cdn.app;
         }
-        Media3Player.preload({ streamUrl: nextEpisode.videoUrl }).catch(() => null);
+        Media3Player.preload({
+          streamUrl: nextEpisode.videoUrl,
+          headers: Object.keys(headers).length > 0 ? headers : undefined,
+        }).catch(() => null);
         Media3Player.prepareNext({
           streamUrl: nextEpisode.videoUrl,
           headers: Object.keys(headers).length > 0 ? headers : undefined,

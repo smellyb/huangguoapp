@@ -40,6 +40,9 @@ import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
+import com.huangguo.app.MainActivity;
+
+
 
 import com.getcapacitor.JSObject;
 import com.getcapacitor.Plugin;
@@ -65,6 +68,8 @@ public class Media3PlayerPlugin extends Plugin {
     private final ExoPlayer[] mPlayers = new ExoPlayer[2];
     private final PlayerView[] mPlayerViews = new PlayerView[2];
     private final String[] mStreamUrls = new String[2];
+    private final String[] mSessionIds = new String[2];
+    private final boolean[] mFirstFrameRendered = new boolean[2];
     private FrameLayout mPlayerContainer;
     private int mActiveSlot = 0;
 
@@ -86,10 +91,16 @@ public class Media3PlayerPlugin extends Plugin {
     private boolean mPausedByLifecycle = false;
     private boolean mIsDucking = false;
     private volatile boolean mIsInBackground = false;
+    private boolean mImmersiveEnabled = false;
 
     private final AudioManager.OnAudioFocusChangeListener mAudioFocusChangeListener = focusChange -> {
         mProgressHandler.post(() -> handleAudioFocusChange(focusChange));
     };
+
+    private void notifyActive(String event, JSObject payload) {
+        payload.put("sessionId", mSessionIds[mActiveSlot]);
+        notifyListeners(event, payload);
+    }
 
     private static synchronized SimpleCache getCache(Context context) {
         if (sDownloadCache == null) {
@@ -120,7 +131,7 @@ public class Media3PlayerPlugin extends Plugin {
                 ret.put("duration", durationSec);
                 ret.put("bufferedPosition", bufferedSec);
                 ret.put("activeSlot", mActiveSlot);
-                notifyListeners("timeUpdate", ret);
+                notifyActive("timeUpdate", ret);
 
                 mProgressHandler.postDelayed(this, 250);
             } else {
@@ -231,7 +242,7 @@ public class Media3PlayerPlugin extends Plugin {
                     }
                     stateObj.put("state", stateStr);
                     stateObj.put("slot", slot);
-                    notifyListeners("playbackStateChanged", stateObj);
+                    notifyActive("playbackStateChanged", stateObj);
                 } else {
                     // Standby pre-rendered slot ready state
                     if (playbackState == Player.STATE_READY) {
@@ -250,7 +261,8 @@ public class Media3PlayerPlugin extends Plugin {
                 if (slot == mActiveSlot) {
                     JSObject playObj = new JSObject();
                     playObj.put("isPlaying", isPlaying);
-                    notifyListeners("isPlayingChanged", playObj);
+                    playObj.put("playWhenReady", mPlayers[slot].getPlayWhenReady());
+                    notifyActive("isPlayingChanged", playObj);
 
                     if (isPlaying) {
                         startProgressTimer();
@@ -261,12 +273,20 @@ public class Media3PlayerPlugin extends Plugin {
             }
 
             @Override
+            public void onRenderedFirstFrame() {
+                mFirstFrameRendered[slot] = true;
+                if (slot == mActiveSlot) {
+                    notifyActive("firstFrameRendered", new JSObject());
+                }
+            }
+
+            @Override
             public void onPlayerError(PlaybackException error) {
                 if (slot == mActiveSlot) {
                     Log.e(TAG, "Active Media3 Player Error: " + error.getMessage(), error);
                     mStreamUrls[slot] = null;
                     JSObject errObj = buildPlayerErrorPayload(error);
-                    notifyListeners("playerError", errObj);
+                    notifyActive("playerError", errObj);
                     stopProgressTimer();
                 } else {
                     Log.w(TAG, "Standby pre-render slot " + slot + " encountered error: " + error.getMessage());
@@ -282,7 +302,7 @@ public class Media3PlayerPlugin extends Plugin {
                     JSObject sizeObj = new JSObject();
                     sizeObj.put("width", videoSize.width);
                     sizeObj.put("height", videoSize.height);
-                    notifyListeners("videoSizeChanged", sizeObj);
+                    notifyActive("videoSizeChanged", sizeObj);
                 }
             }
         };
@@ -512,7 +532,7 @@ public class Media3PlayerPlugin extends Plugin {
         obj.put("pausedByLifecycle", pausedByLifecycle);
         obj.put("paused", paused);
         obj.put("resumed", resumed);
-        notifyListeners("lifecycle", obj);
+        notifyActive("lifecycle", obj);
     }
 
     private String mapPlaybackState(int playbackState) {
@@ -570,6 +590,8 @@ public class Media3PlayerPlugin extends Plugin {
         }
 
         final boolean requestedAutoPlay = call.getBoolean("autoPlay", true);
+        final String sessionId = call.getString("sessionId");
+        final boolean forceReload = call.getBoolean("forceReload", false);
         final double startSeconds = call.getDouble("startSeconds", 0.0);
         final JSObject headers = call.getObject("headers");
         final String resizeMode = call.getString("resizeMode", mCurrentResizeMode);
@@ -588,7 +610,8 @@ public class Media3PlayerPlugin extends Plugin {
                 ExoPlayer activeP = mPlayers[mActiveSlot];
 
                 // If already playing this url and initialized, resume cleanly
-                if (streamUrl.equals(mStreamUrls[mActiveSlot]) && activeP != null && activeP.getPlaybackState() != Player.STATE_IDLE) {
+                if (!forceReload && streamUrl.equals(mStreamUrls[mActiveSlot]) && activeP != null && activeP.getPlaybackState() != Player.STATE_IDLE) {
+                    mSessionIds[mActiveSlot] = sessionId;
                     if (startSeconds > 0) {
                         activeP.seekTo((long) (startSeconds * 1000));
                     }
@@ -606,7 +629,9 @@ public class Media3PlayerPlugin extends Plugin {
 
                 // If the other slot is already pre-rendered with this exact streamUrl, perform 0ms switch!
                 int nextSlot = 1 - mActiveSlot;
-                if (streamUrl.equals(mPreparedNextUrl) && mPlayers[nextSlot] != null && mIsNextPrepared) {
+                if (!forceReload && streamUrl.equals(mPreparedNextUrl) && mPlayers[nextSlot] != null && mIsNextPrepared) {
+                    mSessionIds[nextSlot] = sessionId;
+                    if (startSeconds > 0) mPlayers[nextSlot].seekTo((long) (startSeconds * 1000));
                     doSeamlessSwitch(streamUrl, autoPlay, headers, call);
                     return;
                 }
@@ -616,6 +641,9 @@ public class Media3PlayerPlugin extends Plugin {
                 mPausedByLifecycle = false;
                 mPausedByAudioFocusLoss = false;
 
+                activeP.stop();
+                mSessionIds[mActiveSlot] = sessionId;
+                mFirstFrameRendered[mActiveSlot] = false;
                 mStreamUrls[mActiveSlot] = streamUrl;
                 MediaSource mediaSource = createMediaSource(context, streamUrl, headers);
                 activeP.setMediaSource(mediaSource);
@@ -670,6 +698,8 @@ public class Media3PlayerPlugin extends Plugin {
 
                 mPreparedNextUrl = streamUrl;
                 mStreamUrls[nextSlot] = streamUrl;
+                mSessionIds[nextSlot] = null;
+                mFirstFrameRendered[nextSlot] = false;
                 mIsNextPrepared = false;
 
                 // Pre-render in background standby slot in silence
@@ -744,11 +774,11 @@ public class Media3PlayerPlugin extends Plugin {
                 JSObject sizeObj = new JSObject();
                 sizeObj.put("width", nextP.getVideoSize().width);
                 sizeObj.put("height", nextP.getVideoSize().height);
-                notifyListeners("videoSizeChanged", sizeObj);
+                notifyActive("videoSizeChanged", sizeObj);
             }
             JSObject stateObj = new JSObject();
-            stateObj.put("state", "ready");
-            notifyListeners("playbackStateChanged", stateObj);
+            stateObj.put("state", mapPlaybackState(nextP.getPlaybackState()));
+            notifyActive("playbackStateChanged", stateObj);
 
             mPreparedNextUrl = null;
             mIsNextPrepared = false;
@@ -856,7 +886,7 @@ public class Media3PlayerPlugin extends Plugin {
             if (mIsInBackground) {
                 JSObject playObj = new JSObject();
                 playObj.put("isPlaying", false);
-                notifyListeners("isPlayingChanged", playObj);
+                notifyActive("isPlayingChanged", playObj);
                 call.resolve();
                 return;
             }
@@ -865,7 +895,7 @@ public class Media3PlayerPlugin extends Plugin {
             if (!requestAudioFocus()) {
                 JSObject playObj = new JSObject();
                 playObj.put("isPlaying", false);
-                notifyListeners("isPlayingChanged", playObj);
+                notifyActive("isPlayingChanged", playObj);
                 call.resolve();
                 return;
             }
@@ -956,6 +986,7 @@ public class Media3PlayerPlugin extends Plugin {
     @PluginMethod
     public void preload(PluginCall call) {
         String streamUrl = call.getString("streamUrl");
+        JSObject headers = call.getObject("headers");
         if (streamUrl == null || streamUrl.trim().isEmpty()) {
             call.reject("streamUrl is required");
             return;
@@ -968,6 +999,15 @@ public class Media3PlayerPlugin extends Plugin {
                     .setAllowCrossProtocolRedirects(true)
                     .setConnectTimeoutMs(8000)
                     .setReadTimeoutMs(8000);
+                if (headers != null) {
+                    Map<String, String> headerMap = new HashMap<>();
+                    Iterator<String> it = headers.keys();
+                    while (it.hasNext()) {
+                        String key = it.next();
+                        headerMap.put(key, headers.getString(key));
+                    }
+                    httpFactory.setDefaultRequestProperties(headerMap);
+                }
 
                 CacheDataSource cacheDataSource = new CacheDataSource.Factory()
                     .setCache(getCache(context))
@@ -1006,6 +1046,56 @@ public class Media3PlayerPlugin extends Plugin {
                 }
             }
             call.resolve();
+        });
+    }
+
+    private void applyImmersiveMode(boolean enabled) {
+        if (getActivity() instanceof MainActivity) {
+            ((MainActivity) getActivity()).setPlayerImmersive(enabled);
+        }
+    }
+
+    @PluginMethod
+    public void setImmersive(PluginCall call) {
+        final boolean enabled = call.getBoolean("enabled", false);
+        mImmersiveEnabled = enabled;
+        if (getActivity() == null) {
+            call.reject("Activity is not available");
+            return;
+        }
+        getActivity().runOnUiThread(() -> {
+            applyImmersiveMode(enabled);
+            call.resolve();
+        });
+    }
+
+    @PluginMethod
+    public void getPlayerState(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            ExoPlayer activeP = mPlayers[mActiveSlot];
+            JSObject ret = new JSObject();
+            ret.put("initialized", activeP != null);
+            ret.put("state", activeP == null ? "idle" : mapPlaybackState(activeP.getPlaybackState()));
+            ret.put("isPlaying", activeP != null && activeP.isPlaying());
+            ret.put("playWhenReady", activeP != null && activeP.getPlayWhenReady());
+            ret.put("firstFrameRendered", mFirstFrameRendered[mActiveSlot]);
+            ret.put("width", activeP == null ? 0 : activeP.getVideoSize().width);
+            ret.put("height", activeP == null ? 0 : activeP.getVideoSize().height);
+            ret.put("currentTime", activeP == null ? 0.0 : activeP.getCurrentPosition() / 1000.0);
+            ret.put(
+                "duration",
+                activeP != null && activeP.getDuration() > 0 ? activeP.getDuration() / 1000.0 : 0.0
+            );
+            ret.put(
+                "bufferedPosition",
+                activeP == null ? 0.0 : activeP.getBufferedPosition() / 1000.0
+            );
+            ret.put("activeSlot", mActiveSlot);
+            ret.put("sessionId", mSessionIds[mActiveSlot]);
+            if (activeP != null && activeP.getPlayerError() != null) {
+                ret.put("error", buildPlayerErrorPayload(activeP.getPlayerError()));
+            }
+            call.resolve(ret);
         });
     }
 
@@ -1061,6 +1151,8 @@ public class Media3PlayerPlugin extends Plugin {
         getActivity().runOnUiThread(() -> {
             stopProgressTimer();
             abandonAudioFocus();
+            mImmersiveEnabled = false;
+            applyImmersiveMode(false);
             mPausedByLifecycle = false;
             mPausedByAudioFocusLoss = false;
             if (getActivity() != null) {
@@ -1109,14 +1201,14 @@ public class Media3PlayerPlugin extends Plugin {
             if (wasPlaying) {
                 JSObject playObj = new JSObject();
                 playObj.put("isPlaying", false);
-                notifyListeners("isPlayingChanged", playObj);
+                notifyActive("isPlayingChanged", playObj);
 
                 if (activeP != null) {
                     JSObject stateObj = new JSObject();
                     stateObj.put("state", mapPlaybackState(activeP.getPlaybackState()));
                     stateObj.put("slot", mActiveSlot);
                     stateObj.put("reason", lifecycleState);
-                    notifyListeners("playbackStateChanged", stateObj);
+                    notifyActive("playbackStateChanged", stateObj);
                 }
             }
             emitLifecycleEvent(lifecycleState, wasPlaying, mPausedByLifecycle, wasPlaying, false);
@@ -1142,13 +1234,16 @@ public class Media3PlayerPlugin extends Plugin {
     protected void handleOnResume() {
         super.handleOnResume();
         mIsInBackground = false;
+        if (mImmersiveEnabled) {
+            mProgressHandler.post(() -> applyImmersiveMode(true));
+        }
         mProgressHandler.post(() -> {
             boolean pausedByLifecycle = mPausedByLifecycle;
             ExoPlayer activeP = mPlayers[mActiveSlot];
             if (activeP != null && !activeP.isPlaying()) {
                 JSObject playObj = new JSObject();
                 playObj.put("isPlaying", false);
-                notifyListeners("isPlayingChanged", playObj);
+                notifyActive("isPlayingChanged", playObj);
             }
             emitLifecycleEvent("resumed", false, pausedByLifecycle, false, false);
         });
@@ -1159,6 +1254,8 @@ public class Media3PlayerPlugin extends Plugin {
         super.handleOnDestroy();
         stopProgressTimer();
         abandonAudioFocus();
+        mImmersiveEnabled = false;
+        applyImmersiveMode(false);
         if (getActivity() != null) {
             getActivity().setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         }

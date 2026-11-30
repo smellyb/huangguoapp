@@ -1,5 +1,9 @@
 import { useEffect, useRef, type MutableRefObject } from 'react';
-import Media3Player, { isNativeMedia3Available } from '../../plugins/media3Player';
+import Media3Player, {
+  isNativeMedia3Available,
+  type PlayerEventContext,
+  type PlayerStateSnapshot,
+} from '../../plugins/media3Player';
 import type { CdnAuthConfig, PlaybackRate } from '../../types/drama';
 import { isAuthOrExpiredMessage, type StreamErrorInfo } from './playerTypes';
 
@@ -23,11 +27,7 @@ export interface UseNativeMedia3PlayerOptions {
   onBufferingChange: (buffering: boolean) => void;
   onVideoReady: () => void;
   onPlayingChange: (playing: boolean) => void;
-  onTimeUpdate: (
-    currentTime: number,
-    duration?: number,
-    bufferedRatio?: number
-  ) => void;
+  onTimeUpdate: (currentTime: number, duration?: number, bufferedRatio?: number) => void;
   onAspectRatioChange: (ratio: number) => void;
   onEnded: () => void;
   onStreamError: (error: StreamErrorInfo) => void;
@@ -41,241 +41,240 @@ export interface UseNativeMedia3PlayerOptions {
   ) => void;
 }
 
-/**
- * Manages the Android Media3 (ExoPlayer) Dual-Player Pool lifecycle,
- * audio focus / background lifecycle sync, resize mode, speed, and volume.
- */
-export function useNativeMedia3Player({
-  enabled,
-  streamUrl,
-  cdn,
-  dramaId,
-  episodeNumber,
-  durationSeconds,
-  initialTimeSeconds,
-  isPlaying,
-  playbackRate,
-  isSpeedBoosting,
-  volume,
-  isMuted,
-  effectiveFit,
-  autoAdvance,
-  retryToken,
-  currentTimeRef,
-  onBufferingChange,
-  onVideoReady,
-  onPlayingChange,
-  onTimeUpdate,
-  onAspectRatioChange,
-  onEnded,
-  onStreamError,
-  onLifecycleNotice,
-  onRecordProgress,
-}: UseNativeMedia3PlayerOptions): void {
-  const isPlayingRef = useRef(isPlaying);
-  isPlayingRef.current = isPlaying;
+// Native playback is a singleton. Serialize setup, commands and teardown,
+// including StrictMode's setup/cleanup/setup and rapid episode changes.
+let nativeCommands = Promise.resolve();
+let sessionSequence = 0;
+function enqueueNative(command: () => Promise<void>): Promise<void> {
+  const pending = nativeCommands.then(command);
+  nativeCommands = pending.catch(() => undefined);
+  return pending;
+}
 
-  const durationRef = useRef(durationSeconds);
-  durationRef.current = durationSeconds;
+const BUFFER_TIMEOUT_MS = 12_000;
 
-  const autoAdvanceRef = useRef(autoAdvance);
-  autoAdvanceRef.current = autoAdvance;
+export function useNativeMedia3Player(options: UseNativeMedia3PlayerOptions): void {
+  const latest = useRef(options);
+  latest.current = options;
+  const control = useRef<{ sync: () => void } | null>(null);
+  const { enabled, streamUrl, dramaId, episodeNumber, retryToken } = options;
+  const authKey = options.cdn?.authKey;
+  const authValue = options.cdn?.authValue;
+  const cdnApp = options.cdn?.app;
 
-  const callbacksRef = useRef({
-    onBufferingChange,
-    onVideoReady,
-    onPlayingChange,
-    onTimeUpdate,
-    onAspectRatioChange,
-    onEnded,
-    onStreamError,
-    onLifecycleNotice,
-    onRecordProgress,
-  });
-  callbacksRef.current = {
-    onBufferingChange,
-    onVideoReady,
-    onPlayingChange,
-    onTimeUpdate,
-    onAspectRatioChange,
-    onEnded,
-    onStreamError,
-    onLifecycleNotice,
-    onRecordProgress,
-  };
-
-  // Initialize active stream & attach native Media3 listeners
   useEffect(() => {
     if (!enabled || !streamUrl) return;
 
-    const headers: Record<string, string> = {};
-    if (cdn?.authKey && cdn.authValue) {
-      headers[cdn.authKey] = cdn.authValue;
-    }
-    if (cdn?.app) {
-      headers['x-cdn-app'] = cdn.app;
-    }
-
+    const sessionId = dramaId + ':' + episodeNumber + ':' + (++sessionSequence);
     let active = true;
+    let initialized = false;
+    let failed = false;
+    let background = false;
+    let ended = false;
+    let firstFrame = false;
+    let bufferTimer: number | undefined;
+    let pollTimer: number | undefined;
+    let polling = false;
+    let lastPosition: number | undefined;
+    const initialSeconds = latest.current.initialTimeSeconds;
+    const headers: Record<string, string> = {};
+    if (authKey && authValue) headers[authKey] = authValue;
+    if (cdnApp) headers['x-cdn-app'] = cdnApp;
 
-    Media3Player.initPlayer({
-      streamUrl,
-      autoPlay: isPlayingRef.current,
-      startSeconds: initialTimeSeconds > 0 ? initialTimeSeconds : 0,
-      headers: Object.keys(headers).length > 0 ? headers : undefined,
-      resizeMode: effectiveFit === 'cover' ? 'zoom' : 'fit',
-    }).catch((err) => {
-      if (active) {
-        console.warn('[useNativeMedia3Player] Media3 init failed:', err);
-        const msg = err instanceof Error ? err.message : '原生播放器初始化失败';
-        callbacksRef.current.onBufferingChange(false);
-        callbacksRef.current.onStreamError({
-          message: msg,
-          isAuthOrExpired: isAuthOrExpiredMessage(msg),
+    const isCurrent = (event: PlayerEventContext) => active && event.sessionId === sessionId;
+    const clearBufferTimer = () => {
+      window.clearTimeout(bufferTimer);
+      bufferTimer = undefined;
+    };
+    const reportError = (error: StreamErrorInfo) => {
+      if (!active || failed) return;
+      failed = true;
+      clearBufferTimer();
+      latest.current.onBufferingChange(false);
+      latest.current.onStreamError(error);
+      void enqueueNative(async () => {
+        if (active && initialized) await Media3Player.pause();
+      }).catch(() => undefined);
+    };
+    const showBuffering = () => {
+      if (!active || failed || background) return;
+      if (initialized && !latest.current.isPlaying) {
+        clearBufferTimer();
+        latest.current.onBufferingChange(false);
+        return;
+      }
+      latest.current.onBufferingChange(true);
+      if (bufferTimer !== undefined) return;
+      bufferTimer = window.setTimeout(() => reportError({
+        message: '视频加载超时，请重试或切换线路。',
+        isAuthOrExpired: false,
+      }), BUFFER_TIMEOUT_MS);
+    };
+    const ready = () => {
+      clearBufferTimer();
+      latest.current.onBufferingChange(false);
+    };
+    const rendered = () => {
+      if (failed) return;
+      firstFrame = true;
+      ready();
+      latest.current.onVideoReady();
+    };
+    const recordPosition = (seconds: number, duration: number, buffered: number) => {
+      latest.current.currentTimeRef.current = seconds;
+      latest.current.onTimeUpdate(
+        seconds,
+        duration > 0 ? duration : undefined,
+        duration > 0 ? buffered / duration : undefined
+      );
+      latest.current.onRecordProgress(
+        dramaId, episodeNumber, seconds, duration || latest.current.durationSeconds, false
+      );
+      lastPosition = seconds;
+    };
+    const handleEnded = () => {
+      if (ended || failed) return;
+      ended = true;
+      ready();
+      latest.current.onPlayingChange(false);
+      if (latest.current.autoAdvance) latest.current.onEnded();
+    };
+    const applySnapshot = (snapshot: PlayerStateSnapshot) => {
+      if (!isCurrent(snapshot) || failed) return;
+      if (snapshot.error) {
+        reportError(snapshot.error);
+        return;
+      }
+      if (snapshot.width > 0 && snapshot.height > 0) {
+        latest.current.onAspectRatioChange(snapshot.width / snapshot.height);
+      }
+      if (snapshot.firstFrameRendered && !firstFrame) rendered();
+      if (snapshot.state === 'buffering') showBuffering();
+      else if (snapshot.state === 'ready') {
+        if (snapshot.playWhenReady && !firstFrame) showBuffering();
+        else ready();
+      } else if (snapshot.state === 'ended') handleEnded();
+      if (snapshot.currentTime !== lastPosition && snapshot.state !== 'idle') {
+        recordPosition(snapshot.currentTime, snapshot.duration, snapshot.bufferedPosition);
+      }
+    };
+
+    const sync = () => {
+      void enqueueNative(async () => {
+        if (!active || !initialized || failed) return;
+        const desired = latest.current;
+        await Media3Player.setSpeed({ speed: desired.isSpeedBoosting ? 2 : desired.playbackRate });
+        await Media3Player.setVolume({ volume: desired.isMuted ? 0 : desired.volume });
+        await Media3Player.setResizeMode({ mode: desired.effectiveFit === 'cover' ? 'zoom' : 'fit' });
+        if (!active) return;
+        if (latest.current.isPlaying && !background) await Media3Player.play();
+        else {
+          await Media3Player.pause();
+          ready();
+        }
+      }).catch((error: unknown) => reportError({
+        message: error instanceof Error ? error.message : '播放器控制失败，请重试。',
+      }));
+    };
+    control.current = { sync };
+    showBuffering();
+
+    const subscriptions = [
+      Media3Player.addListener('playbackStateChanged', (event) => {
+        if (!isCurrent(event) || failed) return;
+        if (event.state === 'buffering') showBuffering();
+        else if (event.state === 'ready') {
+          if (firstFrame || !latest.current.isPlaying) ready();
+        } else if (event.state === 'ended') handleEnded();
+      }),
+      Media3Player.addListener('firstFrameRendered', (event) => {
+        if (isCurrent(event)) rendered();
+      }),
+      Media3Player.addListener('isPlayingChanged', (event) => {
+        if (!isCurrent(event) || failed) return;
+        // isPlaying=false also means buffering. It must never become a pause command.
+        if (event.isPlaying && firstFrame) ready();
+      }),
+      Media3Player.addListener('timeUpdate', (event) => {
+        if (!isCurrent(event) || failed) return;
+        recordPosition(event.currentTime, event.duration, event.bufferedPosition);
+      }),
+      Media3Player.addListener('videoSizeChanged', (event) => {
+        if (isCurrent(event) && event.width > 0 && event.height > 0) {
+          latest.current.onAspectRatioChange(event.width / event.height);
+        }
+      }),
+      Media3Player.addListener('playerError', (event) => {
+        if (isCurrent(event)) reportError({
+          message: event.message || '视频暂时无法播放，请重试。',
+          isAuthOrExpired: event.isAuthOrExpired || isAuthOrExpiredMessage(event.message, event.httpStatus),
+          httpStatus: event.httpStatus,
         });
-      }
-    });
-
-    const subState = Media3Player.addListener('playbackStateChanged', (ev) => {
-      if (!active) return;
-      if (ev.state === 'buffering') {
-        callbacksRef.current.onBufferingChange(true);
-      } else if (ev.state === 'ready') {
-        callbacksRef.current.onBufferingChange(false);
-        callbacksRef.current.onVideoReady();
-      } else if (ev.state === 'ended') {
-        callbacksRef.current.onPlayingChange(false);
-        if (autoAdvanceRef.current) {
-          callbacksRef.current.onEnded();
+      }),
+      Media3Player.addListener('lifecycle', (event) => {
+        if (!isCurrent(event) || failed) return;
+        if (['paused', 'stopped', 'audioFocusLoss', 'audioFocusLossTransient'].includes(event.state)) {
+          background = event.state === 'paused' || event.state === 'stopped';
+          ready();
+          latest.current.onPlayingChange(false);
+          latest.current.onRecordProgress(
+            dramaId, episodeNumber, latest.current.currentTimeRef.current,
+            latest.current.durationSeconds, true
+          );
+        } else if (event.state === 'resumed') {
+          background = false;
+          if (event.pausedByLifecycle) {
+            latest.current.onLifecycleNotice?.('应用已回到前台，点击继续播放');
+          }
         }
-      }
-    });
+      }),
+    ];
 
-    const subPlay = Media3Player.addListener('isPlayingChanged', (ev) => {
-      if (!active) return;
-      callbacksRef.current.onPlayingChange(ev.isPlaying);
-    });
-
-    const subTime = Media3Player.addListener('timeUpdate', (ev) => {
-      if (!active) return;
-      currentTimeRef.current = ev.currentTime;
-      const bufferedRatio =
-        ev.duration > 0 ? ev.bufferedPosition / ev.duration : undefined;
-      callbacksRef.current.onTimeUpdate(
-        ev.currentTime,
-        ev.duration > 0 ? ev.duration : undefined,
-        bufferedRatio
-      );
-      callbacksRef.current.onRecordProgress(
-        dramaId,
-        episodeNumber,
-        ev.currentTime,
-        ev.duration || durationRef.current,
-        false
-      );
-    });
-
-    const subSize = Media3Player.addListener('videoSizeChanged', (ev) => {
-      if (!active) return;
-      if (ev.width > 0 && ev.height > 0) {
-        callbacksRef.current.onAspectRatioChange(ev.width / ev.height);
-      }
-    });
-
-    const subErr = Media3Player.addListener('playerError', (ev) => {
-      if (!active) return;
-      callbacksRef.current.onBufferingChange(false);
-      const isAuthOrExpired = Boolean(
-        ev.isAuthOrExpired || isAuthOrExpiredMessage(ev.message, ev.httpStatus)
-      );
-      callbacksRef.current.onStreamError({
-        message: ev.message || '原生播放异常',
-        isAuthOrExpired,
-        httpStatus: ev.httpStatus,
+    void Promise.all(subscriptions).then(() => enqueueNative(async () => {
+      if (!active || failed) return;
+      await Media3Player.initPlayer({
+        sessionId, streamUrl, autoPlay: latest.current.isPlaying,
+        forceReload: true,
+        startSeconds: Math.max(0, initialSeconds),
+        headers: Object.keys(headers).length ? headers : undefined,
+        resizeMode: latest.current.effectiveFit === 'cover' ? 'zoom' : 'fit',
       });
-    });
-
-    const subLifecycle = Media3Player.addListener('lifecycle', (ev) => {
       if (!active) return;
-      if (
-        ev.state === 'paused' ||
-        ev.state === 'stopped' ||
-        ev.state === 'audioFocusLoss' ||
-        ev.state === 'audioFocusLossTransient'
-      ) {
-        callbacksRef.current.onPlayingChange(false);
-        callbacksRef.current.onRecordProgress(
-          dramaId,
-          episodeNumber,
-          currentTimeRef.current,
-          durationRef.current,
-          true
-        );
-      } else if (ev.state === 'resumed') {
-        if (ev.pausedByLifecycle) {
-          callbacksRef.current.onPlayingChange(false);
-          callbacksRef.current.onLifecycleNotice?.('应用已回到前台，点击继续播放');
-        }
-      } else if (ev.state === 'audioFocusGain' && ev.resumed) {
-        callbacksRef.current.onPlayingChange(true);
-      }
-    });
+      initialized = true;
+      applySnapshot(await Media3Player.getPlayerState());
+      sync();
+      pollTimer = window.setInterval(() => {
+        if (!active || failed || background || polling) return;
+        polling = true;
+        void Media3Player.getPlayerState().then(applySnapshot).catch(() => undefined)
+          .finally(() => { polling = false; });
+      }, 1000);
+    })).catch((error: unknown) => reportError({
+      message: error instanceof Error ? error.message : '播放器初始化失败，请重试。',
+    }));
 
     return () => {
       active = false;
-      subState.then((h) => h.remove());
-      subPlay.then((h) => h.remove());
-      subTime.then((h) => h.remove());
-      subSize.then((h) => h.remove());
-      subErr.then((h) => h.remove());
-      subLifecycle.then((h) => h.remove());
-    };
-  }, [
-    enabled,
-    streamUrl,
-    cdn,
-    dramaId,
-    episodeNumber,
-    initialTimeSeconds,
-    retryToken,
-    currentTimeRef,
-    effectiveFit,
-  ]);
-
-  // Cleanup native player & reset orientation when TheaterPlayer unmounts
-  useEffect(() => {
-    return () => {
-      if (isNativeMedia3Available()) {
-        Media3Player.setOrientation({ orientation: 'portrait' }).catch(() => null);
-        Media3Player.destroy().catch(() => null);
+      control.current = null;
+      clearBufferTimer();
+      window.clearInterval(pollTimer);
+      void enqueueNative(async () => {
+        if (initialized) await Media3Player.pause();
+      }).catch(() => undefined);
+      for (const subscription of subscriptions) {
+        void subscription.then((handle) => handle.remove()).catch(() => undefined);
       }
     };
-  }, []);
+  }, [enabled, streamUrl, authKey, authValue, cdnApp, dramaId, episodeNumber, retryToken]);
 
-  // Sync play/pause & speed
   useEffect(() => {
-    if (!enabled) return;
-    if (isPlaying) {
-      Media3Player.play().catch(() => callbacksRef.current.onPlayingChange(false));
-    } else {
-      Media3Player.pause().catch(() => null);
+    control.current?.sync();
+  }, [options.isPlaying, options.playbackRate, options.isSpeedBoosting,
+    options.isMuted, options.volume, options.effectiveFit]);
+
+  useEffect(() => () => {
+    if (isNativeMedia3Available()) {
+      void enqueueNative(async () => { await Media3Player.destroy(); }).catch(() => undefined);
     }
-    Media3Player.setSpeed({ speed: isSpeedBoosting ? 2.0 : playbackRate }).catch(
-      () => null
-    );
-  }, [enabled, isPlaying, playbackRate, isSpeedBoosting]);
-
-  // Sync volume & mute
-  useEffect(() => {
-    if (!enabled) return;
-    Media3Player.setVolume({ volume: isMuted ? 0 : volume }).catch(() => null);
-  }, [enabled, volume, isMuted]);
-
-  // Sync resize mode
-  useEffect(() => {
-    if (!isNativeMedia3Available()) return;
-    Media3Player.setResizeMode({
-      mode: effectiveFit === 'cover' ? 'zoom' : 'fit',
-    }).catch(() => null);
-  }, [effectiveFit]);
+  }, []);
 }

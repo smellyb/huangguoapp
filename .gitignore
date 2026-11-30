@@ -1,9 +1,26 @@
-# Hongguo unpack source (exceeds GitHub 100MB limit)
-hongguo/
-verify-player.mjs
+# Dependencies & build outputs
+node_modules
+dist
+dist-ssr
+*.local
+
+# Local environment secrets (track .env.example instead)
+.env
+.env.*.local
+
+# Debug profiles & temporary scratch files
 .chrome-verify-profile/
-api_tags.json
-scratch_homepage.html
+tmp-*.html
+scratch_*
+
+# Android build outputs & release signing secrets
+*.apk
+*.aab
+*.keystore
+*.jks
+android/keystore.properties
+keystore.properties
+android/local.properties
 
 # Logs
 logs
@@ -14,20 +31,7 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
-*.local
-
-# Android release signing secrets & build outputs
-*.keystore
-*.jks
-android/keystore.properties
-keystore.properties
-*.apk
-*.aab
-
-# Editor directories and files
+# Editor & OS files
 .vscode/*
 !.vscode/extensions.json
 .idea

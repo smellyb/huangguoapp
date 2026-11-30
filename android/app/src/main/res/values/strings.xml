@@ -4,4 +4,6 @@
     <string name="title_activity_main">黄果短剧</string>
     <string name="package_name">com.huangguo.app</string>
     <string name="custom_url_scheme">com.huangguo.app</string>
+    <string name="download_channel_name">剧集离线缓存</string>
+    <string name="download_channel_desc">用于后台下载短剧 HLS 分片与展示缓存进度</string>
 </resources>

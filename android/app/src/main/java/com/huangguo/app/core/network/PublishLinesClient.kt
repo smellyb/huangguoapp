@@ -1,0 +1,220 @@
+package com.huangguo.app.core.network
+
+import com.huangguo.app.data.model.OfficialChannel
+import com.huangguo.app.data.model.OfficialCatalogDefaults
+import com.huangguo.app.data.model.ServerLine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import java.util.concurrent.TimeUnit
+
+data class PublishLinesSyncResult(
+    val direct: List<ServerLine>,
+    val permanent: List<ServerLine>,
+    val fromRemote: Boolean
+)
+
+data class LatencyResult(
+    val ok: Boolean,
+    val latencyMs: Int,
+    val error: String? = null
+)
+
+class PublishLinesClient(
+    private val baseOkHttpClient: OkHttpClient
+) {
+    private val probeClient: OkHttpClient by lazy {
+        baseOkHttpClient.newBuilder()
+            .connectTimeout(4500, TimeUnit.MILLISECONDS)
+            .readTimeout(4500, TimeUnit.MILLISECONDS)
+            .callTimeout(5000, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    suspend fun syncFromPublishPage(): PublishLinesSyncResult {
+        val sources = listOf(
+            "${OfficialCatalogDefaults.PUBLISH_PAGE_URL}publish.js",
+            "${OfficialCatalogDefaults.PUBLISH_PAGE_FALLBACK}publish.js"
+        )
+        for (src in sources) {
+            try {
+                val script = withContext(Dispatchers.IO) {
+                    val req = Request.Builder().url(src).get().build()
+                    probeClient.newCall(req).execute().use { res ->
+                        if (res.isSuccessful) res.body?.string() else null
+                    }
+                }
+                if (!script.isNullOrBlank()) {
+                    val parsed = parsePublishScript(script)
+                    if (parsed != null && (parsed.first.isNotEmpty() || parsed.second.isNotEmpty())) {
+                        return PublishLinesSyncResult(
+                            direct = parsed.first.ifEmpty { DEFAULT_SPEED_LINES },
+                            permanent = parsed.second.ifEmpty { DEFAULT_PERMANENT_DOMAINS },
+                            fromRemote = true
+                        )
+                    }
+                }
+            } catch (_: Throwable) {
+                // try next publish source
+            }
+        }
+        return PublishLinesSyncResult(
+            direct = DEFAULT_SPEED_LINES,
+            permanent = DEFAULT_PERMANENT_DOMAINS,
+            fromRemote = false
+        )
+    }
+
+    suspend fun testLineLatency(rawUrl: String): LatencyResult = withContext(Dispatchers.IO) {
+        val cleanUrl = rawUrl.trim().trimEnd('/')
+        if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
+            return@withContext LatencyResult(ok = false, latencyMs = 0, error = "无效 URL")
+        }
+        val startNs = System.nanoTime()
+        try {
+            val apiReq = Request.Builder()
+                .url("$cleanUrl/api/videos?page=1&size=1")
+                .header("Accept", "application/json")
+                .get()
+                .build()
+            probeClient.newCall(apiReq).execute().use { res ->
+                val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(12)
+                if (res.isSuccessful) {
+                    return@withContext LatencyResult(ok = true, latencyMs = elapsedMs)
+                }
+                val rootReq = Request.Builder().url(cleanUrl).get().build()
+                probeClient.newCall(rootReq).execute().use { rootRes ->
+                    val rootElapsed = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(15)
+                    if (rootRes.isSuccessful) {
+                        return@withContext LatencyResult(ok = true, latencyMs = rootElapsed)
+                    }
+                }
+                LatencyResult(ok = false, latencyMs = 0, error = "HTTP ${res.code}")
+            }
+        } catch (e: Exception) {
+            LatencyResult(ok = false, latencyMs = 0, error = e.message ?: "连接失败")
+        }
+    }
+
+    suspend fun testAllLines(lines: List<ServerLine>): List<ServerLine> = coroutineScope {
+        lines.map { line ->
+            async {
+                val res = testLineLatency(line.url)
+                if (res.ok) {
+                    line.copy(latencyMs = res.latencyMs, status = "online", errorMessage = null)
+                } else {
+                    line.copy(latencyMs = null, status = "error", errorMessage = res.error)
+                }
+            }
+        }.awaitAll()
+    }
+
+    fun parsePublishScript(jsCode: String): Pair<List<ServerLine>, List<ServerLine>>? {
+        val direct = parseJsLineArray(
+            jsCode = jsCode,
+            varName = "SPEED_LINES",
+            idPrefix = "speed-remote-",
+            category = "direct",
+            defaultNamePrefix = "国内直连线路 ",
+            defaultTag = "推荐",
+            defaultBaseMs = 25
+        )
+        val permanent = parseJsLineArray(
+            jsCode = jsCode,
+            varName = "PERMANENT_DOMAINS",
+            idPrefix = "perm-remote-",
+            category = "permanent",
+            defaultNamePrefix = "官方主入口 ",
+            defaultTag = "主域",
+            defaultBaseMs = 35
+        )
+        return if (direct.isNotEmpty() || permanent.isNotEmpty()) direct to permanent else null
+    }
+
+    private fun parseJsLineArray(
+        jsCode: String,
+        varName: String,
+        idPrefix: String,
+        category: String,
+        defaultNamePrefix: String,
+        defaultTag: String,
+        defaultBaseMs: Int
+    ): List<ServerLine> {
+        val match = Regex("""const\s+$varName\s*=\s*(\[[\s\S]*?\]);""").find(jsCode) ?: return emptyList()
+        val arrayLiteral = match.groupValues[1]
+        // Convert JS object literal keys/single quotes to JSON safely for standard publish.js format
+        val jsonText = arrayLiteral
+            .replace(Regex(""",\s*([}\]])"""), "$1")
+            .replace(Regex("""([{\[,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:"""), "$1\"$2\":")
+            .replace('\'', '"')
+        return try {
+            val arr = JSONArray(jsonText)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val url = obj.optString("url").trim()
+                    if (url.isEmpty()) continue
+                    val ms = when {
+                        obj.has("baseMs") -> obj.optInt("baseMs", defaultBaseMs)
+                        obj.has("speed") -> obj.optString("speed").filter { it.isDigit() }.toIntOrNull() ?: defaultBaseMs
+                        else -> defaultBaseMs
+                    }
+                    add(
+                        ServerLine(
+                            id = "$idPrefix${i + 1}",
+                            name = obj.optString("name").ifBlank { "$defaultNamePrefix${i + 1}" },
+                            url = url,
+                            category = category,
+                            tag = obj.optString("tag").ifBlank { defaultTag },
+                            baseMs = ms,
+                            isOfficial = true
+                        )
+                    )
+                }
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    companion object {
+        val DEFAULT_SPEED_LINES: List<ServerLine> = listOf(
+            ServerLine("speed-1", "国内直连线路 01 (极速免翻)", "https://zv8c.zekpkeusp.cc", "direct", "推荐", 22),
+            ServerLine("speed-2", "国内直连线路 02 (高速免代理)", "https://bgskg.kplsifomz.cc", "direct", "极速", 28),
+            ServerLine("speed-3", "国内直连线路 03 (电信/多线专线)", "https://p8rkne.cqcbvbrwd.cc", "direct", "极速", 31),
+            ServerLine("speed-4", "国内直连线路 04 (移动/联通加速)", "https://sz83.cqcbvbrwd.cc", "direct", "流畅", 36),
+            ServerLine("speed-5", "国内备用直连 05 (防封容灾线路)", "https://3cf1.gieijzmcp.cc", "direct", "稳定", 42)
+        )
+
+        val DEFAULT_PERMANENT_DOMAINS: List<ServerLine> = listOf(
+            ServerLine("perm-1", "官方网站 / 内容主站", "https://huangguoai.com", "permanent", "主域", 32),
+            ServerLine("perm-2", "最新地址 / 中转入口", "https://huangguoai.ai", "permanent", "中转", 28),
+            ServerLine("perm-3", "备用主干 / 官方入口", "https://hgai28.com", "permanent", "备用", 45),
+            ServerLine("perm-4", "创作者与商务合作", "https://huangguoai.me", "permanent", "合作", 51)
+        )
+
+        val OFFICIAL_CHANNELS: List<OfficialChannel> = listOf(
+            OfficialChannel("mail", "官方发信索取最新地址", OfficialCatalogDefaults.OFFICIAL_SUPPORT_EMAIL, "mailto:${OfficialCatalogDefaults.OFFICIAL_SUPPORT_EMAIL}?subject=索取黄果最新地址"),
+            OfficialChannel("tg", "Telegram 官方频道", "t.me/huangguofans", "https://t.me/huangguofans"),
+            OfficialChannel("x", "X (Twitter) 官方账号", "@huangguoai", "https://x.com/huangguoai"),
+            OfficialChannel("tk", "TikTok 官方账号", "@huangguoai", "https://www.tiktok.com/@huangguoai"),
+            OfficialChannel("yt", "YouTube 官方频道", "@huangguoaiai", "https://www.youtube.com/@huangguoaiai")
+        )
+
+        fun findLineLabel(allLines: List<ServerLine>, baseUrl: String): String {
+            val clean = baseUrl.trim().trimEnd('/').lowercase()
+            val matched = allLines.firstOrNull { it.url.trim().trimEnd('/').lowercase() == clean }
+            if (matched != null) {
+                return matched.name.substringBefore(" ").ifBlank { matched.name }
+            }
+            return runCatching {
+                java.net.URI(baseUrl).host?.takeIf { it.isNotBlank() } ?: "自定义"
+            }.getOrDefault("自定义")
+        }
+    }
+}

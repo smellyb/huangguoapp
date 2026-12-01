@@ -53,12 +53,16 @@ android {
         buildConfig = true
     }
 
+    def projectDebugKeystore = file("${rootDir}/debug.keystore")
+
     signingConfigs {
-        debugConfig {
-            storeFile file("${rootDir}/debug.keystore")
-            storePassword "android"
-            keyAlias "androiddebugkey"
-            keyPassword "android"
+        if (projectDebugKeystore.exists()) {
+            debugConfig {
+                storeFile projectDebugKeystore
+                storePassword "android"
+                keyAlias "androiddebugkey"
+                keyPassword "android"
+            }
         }
         if (hasReleaseSigning) {
             release {
@@ -75,7 +79,9 @@ android {
     buildTypes {
         debug {
             minifyEnabled = false
-            signingConfig signingConfigs.debugConfig
+            if (projectDebugKeystore.exists()) {
+                signingConfig signingConfigs.debugConfig
+            }
         }
         release {
             minifyEnabled = true

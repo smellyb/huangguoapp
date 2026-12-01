@@ -12,6 +12,7 @@ import com.huangguo.app.data.model.OfficialCatalogDefaults
 import com.huangguo.app.data.model.RankingType
 import com.huangguo.app.data.parser.DramaMapper
 import com.huangguo.app.data.parser.HomeHtmlFallback
+import com.huangguo.app.data.repository.CatalogRepository
 import com.huangguo.app.data.repository.LibraryRepository
 import com.huangguo.app.data.repository.UpdateRepository
 import okhttp3.OkHttpClient
@@ -216,5 +217,120 @@ class CoverAndDataTests {
             "https://custom.example.com/hub/js/publish.js?t=123",
             client.extractPublishScriptUrlFromHtml("https://custom.example.com/hub/", html)
         )
+    }
+
+    @Test
+    fun `channel panel html parser isolates requested or active panel and ignores hidden panels`() {
+        val html = """
+            <main>
+              <div class="hg-card-grid" data-channel-panel="latest" data-panel-total="1706" hidden="">
+                <div class="hg-drama-card" data-track-item-id="101" data-track-item-name="最新第一部">
+                  <div><div><img data-src="/c/101.jpg" alt="最新第一部" /></div></div>
+                </div>
+              </div>
+              <div class="hg-card-grid" data-channel-panel="hot" data-panel-total="1873" hidden>
+                <div class="hg-drama-card" data-track-item-id="202" data-track-item-name="热播第一部">
+                  <div><div><img data-src="/c/202.jpg" alt="热播第一部" /></div></div>
+                </div>
+              </div>
+              <div class="hg-card-grid is-active" data-channel-panel="random" data-panel-total="1873">
+                <div class="hg-drama-card" data-track-item-id="303" data-track-item-name="随机推荐第一部">
+                  <div><div><img data-src="/c/303.jpg" alt="随机推荐第一部" /></div></div>
+                </div>
+              </div>
+            </main>
+        """.trimIndent()
+
+        val randomPanel = HomeHtmlFallback.parseChannelPanelFromHtml(html, panelName = "random", defaultCategory = DramaCategory.DUANJU)
+        assertEquals(listOf("303"), randomPanel.dramas.map { it.id })
+        assertEquals("随机推荐第一部", randomPanel.dramas.first().title)
+        assertEquals(1873, randomPanel.total)
+
+        val latestPanel = HomeHtmlFallback.parseChannelPanelFromHtml(html, panelName = "latest", defaultCategory = DramaCategory.DUANJU)
+        assertEquals(listOf("101"), latestPanel.dramas.map { it.id })
+        assertEquals(1706, latestPanel.total)
+
+        val autoActive = HomeHtmlFallback.parseChannelPanelFromHtml(html, panelName = null, defaultCategory = DramaCategory.DUANJU)
+        assertEquals(listOf("303"), autoActive.dramas.map { it.id })
+    }
+
+    @Test
+    fun `tag page fallback isolates active grid and extracts total count`() {
+        val html = """
+            <section>
+              <p>现代 · 共 904 部</p>
+              <div class="hg-card-grid is-active">
+                <div class="hg-drama-card" data-track-item-id="501" data-track-item-name="标签页第一部">
+                  <div><div><img data-src="/c/501.jpg" alt="标签页第一部" /></div></div>
+                </div>
+              </div>
+              <aside>
+                <div class="hg-drama-card" data-track-item-id="999" data-track-item-name="侧边栏干扰项">
+                  <div><div><img data-src="/c/999.jpg" alt="侧边栏干扰项" /></div></div>
+                </div>
+              </aside>
+            </section>
+        """.trimIndent()
+
+        val result = HomeHtmlFallback.parseTagPageFallback(html, tagName = "现代", slug = "xiandai")
+        assertFalse(result == null)
+        assertEquals(904, result!!.totalCount)
+        assertEquals(listOf("501"), result.dramas.map { it.id })
+    }
+
+    @Test
+    fun `channel html specs and tag sort api urls align with live website routes`() {
+        val origAll = CatalogRepository.buildChannelHtmlSpec("https://huangguoai.com/", DramaCategory.ORIGINAL, "all", page = 1)
+        assertEquals("https://huangguoai.com/original/?page=1", origAll?.url)
+        assertEquals("drama", origAll?.panelName)
+
+        val origComic = CatalogRepository.buildChannelHtmlSpec("https://huangguoai.com", DramaCategory.ORIGINAL, "manju", page = 2)
+        assertEquals("https://huangguoai.com/original/manju/?page=2", origComic?.url)
+        assertEquals("comic", origComic?.panelName)
+
+        val origShort = CatalogRepository.buildChannelHtmlSpec("https://huangguoai.com", DramaCategory.ORIGINAL, "duanju", page = 1)
+        assertEquals("https://huangguoai.com/original/duanju/?page=1", origShort?.url)
+        assertEquals("short", origShort?.panelName)
+
+        val duanjuLatest = CatalogRepository.buildChannelHtmlSpec("https://huangguoai.com", DramaCategory.DUANJU, "latest", page = 2)
+        assertEquals("https://huangguoai.com/ai-duanju/?page=2", duanjuLatest?.url)
+        assertEquals("latest", duanjuLatest?.panelName)
+
+        val duanjuHot = CatalogRepository.buildChannelHtmlSpec("https://huangguoai.com", DramaCategory.DUANJU, "hot", page = 1)
+        assertEquals("https://huangguoai.com/ai-duanju/hot/?page=1", duanjuHot?.url)
+        assertEquals("hot", duanjuHot?.panelName)
+
+        val manjuRandom = CatalogRepository.buildChannelHtmlSpec("https://huangguoai.com", DramaCategory.MANJU, "random", page = 1, nonce = 777L)
+        assertEquals("https://huangguoai.com/ai-manju/random/?page=1&_t=777", manjuRandom?.url)
+        assertEquals("random", manjuRandom?.panelName)
+
+        assertEquals(
+            "https://huangguoai.com/tag/xiandai/?page=2",
+            CatalogRepository.buildTagPageHtmlUrl("https://huangguoai.com", "xiandai", page = 2)
+        )
+        assertEquals(
+            "https://huangguoai.com/api/videos/tag/%E7%8E%B0%E4%BB%A3?page=1&size=24&sort=hot",
+            CatalogRepository.buildTagApiUrl("https://huangguoai.com", "现代", page = 1, size = 24, sortMode = "hot")
+        )
+        assertEquals(
+            "https://huangguoai.com/api/videos/tag/%E7%8E%B0%E4%BB%A3?page=1&size=24&sort=latest",
+            CatalogRepository.buildTagApiUrl("https://huangguoai.com", "现代", page = 1, size = 24, sortMode = "new")
+        )
+        assertEquals(
+            "https://huangguoai.com/api/videos/tag/%E7%8E%B0%E4%BB%A3?page=1&size=24&sort=random&_t=123",
+            CatalogRepository.buildTagApiUrl("https://huangguoai.com", "现代", page = 1, size = 24, sortMode = "random", nonce = 123L)
+        )
+    }
+
+    @Test
+    fun `prioritizeFreshItems places unseen featured dramas before previously displayed ones`() {
+        val list = listOf(
+            Drama(id = "1", title = "A"),
+            Drama(id = "2", title = "B"),
+            Drama(id = "3", title = "C"),
+            Drama(id = "4", title = "D")
+        )
+        val rotated = CatalogRepository.prioritizeFreshItems(list, excludeIds = setOf("1", "2"), limit = 3)
+        assertEquals(listOf("3", "4", "1"), rotated.map { it.id })
     }
 }

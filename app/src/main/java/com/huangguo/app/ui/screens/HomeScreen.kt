@@ -13,9 +13,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.ScrollableTabRow
@@ -62,11 +66,13 @@ fun HomeScreen(
     latestHistory: WatchHistoryEntity?,
     dramasById: Map<String, Drama>,
     onRefresh: () -> Unit,
+    onRefreshFeatured: () -> Unit,
     onSelectChannel: (DramaCategory, String?) -> Unit,
     onSelectSubFilter: (String) -> Unit,
     onLoadMoreChannel: () -> Unit,
     onSelectRankingTab: (RankingType) -> Unit,
     onSelectTag: (String?) -> Unit,
+    onSelectTagSort: (String) -> Unit,
     onLoadMoreTag: () -> Unit,
     onSelectTopic: (Topic?) -> Unit,
     onLoadMoreTopic: () -> Unit,
@@ -117,6 +123,7 @@ fun HomeScreen(
         browseState.selectedTag?.let { tag ->
             TagDrilldownView(
                 tag = tag,
+                sortMode = browseState.tagSort,
                 dramas = browseState.tagDramas,
                 totalCount = browseState.tagTotal,
                 isLoading = browseState.isTagLoading,
@@ -124,6 +131,7 @@ fun HomeScreen(
                 hasMore = browseState.tagHasMore,
                 onBack = { onSelectTag(null) },
                 onSwitchTag = { onSelectTag(it) },
+                onSelectSort = onSelectTagSort,
                 onOpenAllTags = { showAllTagsSheet = true },
                 onLoadMore = onLoadMoreTag,
                 onPlayDrama = { onPlayDrama(it, null, null) }
@@ -246,6 +254,9 @@ fun HomeScreen(
                                 item {
                                     SectionHeader(
                                         title = "精选推荐",
+                                        secondaryActionLabel = "换一批",
+                                        secondaryActionLoading = homeState.isFeaturedRefreshing,
+                                        onSecondaryAction = onRefreshFeatured,
                                         actionLabel = "更多推荐",
                                         onAction = { onSelectChannel(DramaCategory.DUANJU, "random") }
                                     )
@@ -273,8 +284,8 @@ fun HomeScreen(
                             }
 
                             // 5. 热播短剧
-                            val hotList = homeState.rankingsCache[RankingType.HOT].orEmpty()
-                                .ifEmpty { homeState.sections.hot }
+                            val hotList = homeState.sections.hot
+                                .ifEmpty { homeState.rankingsCache[RankingType.HOT].orEmpty() }
                             if (hotList.isNotEmpty()) {
                                 item {
                                     SectionHeader(
@@ -358,10 +369,21 @@ fun HomeScreen(
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     subFilters.forEach { (key, label) ->
+                                        val isSelected = browseState.channelSubFilter == key
+                                        val isRandomActive = isSelected && key == "random"
                                         FilterChip(
-                                            selected = browseState.channelSubFilter == key,
+                                            selected = isSelected,
                                             onClick = { onSelectSubFilter(key) },
-                                            label = { Text(label) }
+                                            leadingIcon = if (isRandomActive) {
+                                                {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Refresh,
+                                                        contentDescription = "换一批",
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            } else null,
+                                            label = { Text(if (isRandomActive) "换一批" else label) }
                                         )
                                     }
                                 }

@@ -25,6 +25,7 @@ import com.huangguo.app.data.model.ServerLine
 import com.huangguo.app.data.model.Topic
 import com.huangguo.app.data.model.VersionCheckResult
 import com.huangguo.app.data.parser.DramaMapper
+import com.huangguo.app.data.repository.CatalogRepository
 import com.huangguo.app.player.offline.ExportedVideoResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -62,6 +63,7 @@ data class TheaterSession(
 data class HomeUiState(
     val loading: Boolean = true,
     val refreshing: Boolean = false,
+    val isFeaturedRefreshing: Boolean = false,
     val errorMessage: String? = null,
     val sections: HomeSections = HomeSections(),
     val allTopics: List<Topic> = emptyList(),
@@ -72,9 +74,10 @@ data class HomeUiState(
 
 data class HomeBrowseState(
     val activeChannel: DramaCategory = DramaCategory.ALL,
-    val channelSubFilter: String = "latest",
+    val channelSubFilter: String = "hot",
     val selectedRankingTab: RankingType = RankingType.HOT,
     val selectedTag: String? = null,
+    val tagSort: String = CatalogRepository.TAG_SORT_DEFAULT,
     val selectedTopic: Topic? = null,
     val channelDramas: List<Drama> = emptyList(),
     val channelPage: Int = 1,
@@ -188,6 +191,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var lastLoadedBase: String? = null
 
     private var homeLoadJob: Job? = null
+    private var featuredRefreshJob: Job? = null
     private var rankingJob: Job? = null
     private var hotKeywordsJob: Job? = null
     private var channelJob: Job? = null
@@ -265,6 +269,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun cancelBrowseAndSearchJobs() {
         homeLoadJob?.cancel()
+        featuredRefreshJob?.cancel()
         rankingJob?.cancel()
         hotKeywordsJob?.cancel()
         channelJob?.cancel()
@@ -276,12 +281,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun reloadActiveSubViews(baseUrl: String) {
         val browse = _homeBrowseState.value
         browse.selectedTopic?.let { fetchTopicPage(it, page = 1, append = false, baseUrl = baseUrl) }
-        browse.selectedTag?.let { fetchTagList(it, page = 1, append = false, baseUrl = baseUrl) }
+        browse.selectedTag?.let {
+            fetchTagList(it, sortMode = browse.tagSort, page = 1, append = false, baseUrl = baseUrl, forceRefresh = true)
+        }
         if (browse.activeChannel != DramaCategory.ALL &&
             browse.activeChannel != DramaCategory.RANKINGS &&
             browse.activeChannel != DramaCategory.TOPICS
         ) {
-            fetchChannelPage(browse.activeChannel, browse.channelSubFilter, page = 1, append = false, baseUrl = baseUrl)
+            fetchChannelPage(browse.activeChannel, browse.channelSubFilter, page = 1, append = false, baseUrl = baseUrl, forceRefresh = true)
         }
         val query = _searchState.value.query.trim()
         if (query.isNotEmpty()) {
@@ -427,10 +434,38 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun refreshFeaturedDramas() {
+        if (_homeState.value.isFeaturedRefreshing) return
+        featuredRefreshJob?.cancel()
+        featuredRefreshJob = viewModelScope.launch {
+            _homeState.update { it.copy(isFeaturedRefreshing = true) }
+            val currentIds = _homeState.value.sections.featured.take(6).map { it.id }.toSet()
+            val fresh = suspendRunCatching {
+                container.catalogRepository.fetchFreshFeaturedDramas(
+                    baseUrl = settings.value.apiBaseUrl,
+                    excludeIds = currentIds,
+                    limit = 12
+                )
+            }.getOrDefault(emptyList())
+            if (fresh.isNotEmpty()) {
+                mergeDramasIntoStore(fresh)
+                _homeState.update { cur ->
+                    cur.copy(
+                        isFeaturedRefreshing = false,
+                        sections = cur.sections.copy(featured = fresh)
+                    )
+                }
+            } else {
+                _homeState.update { it.copy(isFeaturedRefreshing = false) }
+                showToast("换一批失败，请检查网络或重试")
+            }
+        }
+    }
+
     // ---- Home Channel / Tag / Topic Browse Actions ----
 
     fun selectHomeChannel(channel: DramaCategory, subFilter: String? = null) {
-        val resolvedSub = subFilter ?: if (channel == DramaCategory.ORIGINAL) "all" else "latest"
+        val resolvedSub = subFilter ?: if (channel == DramaCategory.ORIGINAL) "all" else "hot"
         _homeBrowseState.update {
             it.copy(
                 activeChannel = channel,
@@ -444,19 +479,32 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 loadRanking(_homeBrowseState.value.selectedRankingTab)
             }
             DramaCategory.TOPICS -> Unit
-            else -> fetchChannelPage(channel, resolvedSub, page = 1, append = false)
+            else -> fetchChannelPage(
+                channel = channel,
+                subFilter = resolvedSub,
+                page = 1,
+                append = false,
+                forceRefresh = resolvedSub == "random"
+            )
         }
     }
 
     fun setChannelSubFilter(subFilter: String) {
         val current = _homeBrowseState.value
-        if (current.channelSubFilter == subFilter) return
+        val isRandomRefresh = subFilter == "random" && current.channelSubFilter == "random"
+        if (current.channelSubFilter == subFilter && !isRandomRefresh) return
         _homeBrowseState.update { it.copy(channelSubFilter = subFilter) }
         if (current.activeChannel != DramaCategory.ALL &&
             current.activeChannel != DramaCategory.RANKINGS &&
             current.activeChannel != DramaCategory.TOPICS
         ) {
-            fetchChannelPage(current.activeChannel, subFilter, page = 1, append = false)
+            fetchChannelPage(
+                channel = current.activeChannel,
+                subFilter = subFilter,
+                page = 1,
+                append = false,
+                forceRefresh = subFilter == "random"
+            )
         }
     }
 
@@ -471,7 +519,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         subFilter: String,
         page: Int,
         append: Boolean,
-        baseUrl: String = settings.value.apiBaseUrl
+        baseUrl: String = settings.value.apiBaseUrl,
+        forceRefresh: Boolean = false
     ) {
         if (!append) channelJob?.cancel()
         channelJob = viewModelScope.launch {
@@ -486,7 +535,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     page = page,
                     sortMode = subFilter,
                     subFilter = subFilter,
-                    size = 24
+                    size = 24,
+                    forceRefresh = forceRefresh
                 )
             }.getOrNull()
             if (res != null) {
@@ -497,11 +547,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         res.dramas
                     }
+                    val addedCount = if (append) merged.size - cur.channelDramas.size else merged.size
+                    val total = res.total.coerceAtLeast(merged.size)
                     cur.copy(
                         channelDramas = merged,
                         channelPage = page,
-                        channelTotal = res.total,
-                        channelHasMore = res.hasMore,
+                        channelTotal = total,
+                        channelHasMore = res.hasMore && addedCount > 0 && merged.size < total,
                         isChannelLoading = false,
                         isChannelLoadingMore = false
                     )
@@ -525,9 +577,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTag(tag: String?) {
+        val prevTag = _homeBrowseState.value.selectedTag
+        val effectiveSort = if (tag == null || prevTag == null) {
+            CatalogRepository.TAG_SORT_DEFAULT
+        } else {
+            _homeBrowseState.value.tagSort
+        }
         _homeBrowseState.update {
             it.copy(
                 selectedTag = tag,
+                tagSort = effectiveSort,
                 selectedTopic = null,
                 tagPage = 1,
                 tagTotal = 0,
@@ -535,24 +594,48 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         if (tag != null) {
-            fetchTagList(tag, page = 1, append = false)
+            fetchTagList(tag, sortMode = effectiveSort, page = 1, append = false)
         } else {
             tagJob?.cancel()
         }
+    }
+
+    fun setTagSort(sortMode: String) {
+        val cur = _homeBrowseState.value
+        val tag = cur.selectedTag ?: return
+        val normalized = CatalogRepository.normalizeTagSort(sortMode)
+        val isRandomRefresh = normalized == CatalogRepository.TAG_SORT_RANDOM && cur.tagSort == normalized
+        if (cur.tagSort == normalized && !isRandomRefresh) return
+        _homeBrowseState.update {
+            it.copy(
+                tagSort = normalized,
+                tagPage = 1,
+                tagHasMore = false
+            )
+        }
+        fetchTagList(
+            tag = tag,
+            sortMode = normalized,
+            page = 1,
+            append = false,
+            forceRefresh = normalized == CatalogRepository.TAG_SORT_RANDOM
+        )
     }
 
     fun loadMoreTag() {
         val cur = _homeBrowseState.value
         val tag = cur.selectedTag ?: return
         if (cur.isTagLoading || cur.isTagLoadingMore || !cur.tagHasMore) return
-        fetchTagList(tag, page = cur.tagPage + 1, append = true)
+        fetchTagList(tag, sortMode = cur.tagSort, page = cur.tagPage + 1, append = true)
     }
 
     private fun fetchTagList(
         tag: String,
+        sortMode: String = _homeBrowseState.value.tagSort,
         page: Int = 1,
         append: Boolean = false,
-        baseUrl: String = settings.value.apiBaseUrl
+        baseUrl: String = settings.value.apiBaseUrl,
+        forceRefresh: Boolean = false
     ) {
         if (!append) tagJob?.cancel()
         tagJob = viewModelScope.launch {
@@ -561,7 +644,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 else it.copy(isTagLoading = true, tagPage = 1)
             }
             val res = suspendRunCatching {
-                container.catalogRepository.fetchDramasByTag(baseUrl, tag, page = page, size = 24)
+                container.catalogRepository.fetchDramasByTag(
+                    baseUrl = baseUrl,
+                    tag = tag,
+                    page = page,
+                    size = 24,
+                    sortMode = sortMode,
+                    forceRefresh = forceRefresh
+                )
             }.getOrNull()
             if (res != null) {
                 if (res.dramas.isNotEmpty()) mergeDramasIntoStore(res.dramas)
@@ -571,12 +661,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     } else {
                         res.dramas
                     }
+                    val addedCount = if (append) merged.size - cur.tagDramas.size else merged.size
                     val total = (res.totalCount ?: merged.size).coerceAtLeast(merged.size)
                     cur.copy(
                         tagDramas = merged,
                         tagPage = page,
                         tagTotal = total,
-                        tagHasMore = res.dramas.isNotEmpty() && merged.size < total,
+                        tagHasMore = addedCount > 0 && merged.size < total,
                         isTagLoading = false,
                         isTagLoadingMore = false
                     )

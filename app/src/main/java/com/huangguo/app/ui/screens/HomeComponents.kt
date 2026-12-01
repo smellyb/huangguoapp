@@ -243,6 +243,7 @@ internal fun TopicDrilldownView(
 @Composable
 internal fun TagDrilldownView(
     tag: String,
+    sortMode: String,
     dramas: List<Drama>,
     totalCount: Int,
     isLoading: Boolean,
@@ -250,10 +251,17 @@ internal fun TagDrilldownView(
     hasMore: Boolean,
     onBack: () -> Unit,
     onSwitchTag: (String) -> Unit,
+    onSelectSort: (String) -> Unit,
     onOpenAllTags: () -> Unit,
     onLoadMore: () -> Unit,
     onPlayDrama: (Drama) -> Unit
 ) {
+    val sortOptions = listOf(
+        com.huangguo.app.data.repository.CatalogRepository.TAG_SORT_DEFAULT to "综合默认",
+        com.huangguo.app.data.repository.CatalogRepository.TAG_SORT_HOT to "按热度",
+        com.huangguo.app.data.repository.CatalogRepository.TAG_SORT_LATEST to "最新更新",
+        com.huangguo.app.data.repository.CatalogRepository.TAG_SORT_RANDOM to "随机推荐"
+    )
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -288,7 +296,7 @@ internal fun TagDrilldownView(
     }
     LazyRow(
         modifier = Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         items(com.huangguo.app.data.model.OfficialCatalogDefaults.POPULAR_TAGS, key = { it }) { itemTag ->
@@ -296,6 +304,38 @@ internal fun TagDrilldownView(
                 selected = itemTag.equals(tag, ignoreCase = true),
                 onClick = { if (!itemTag.equals(tag, ignoreCase = true)) onSwitchTag(itemTag) },
                 label = { Text(itemTag) }
+            )
+        }
+    }
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        item(key = "sort_label") {
+            Text(
+                text = "排序",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        items(sortOptions, key = { it.first }) { (key, label) ->
+            val selected = sortMode == key
+            val isRandomActive = selected && key == com.huangguo.app.data.repository.CatalogRepository.TAG_SORT_RANDOM
+            FilterChip(
+                selected = selected,
+                onClick = { onSelectSort(key) },
+                leadingIcon = if (isRandomActive) {
+                    {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "换一批",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                } else null,
+                label = { Text(if (isRandomActive) "换一批" else label) }
             )
         }
     }

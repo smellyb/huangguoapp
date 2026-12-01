@@ -340,9 +340,19 @@ object DramaMapper {
     }
 }
 
+data class HtmlPanelParseResult(
+    val dramas: List<Drama>,
+    val total: Int? = null
+)
+
 object HomeHtmlFallback {
     private val sectionRegex = Regex("""<section\b[^>]*class=["']([^"']*)["'][^>]*>([\s\S]*?)</section>""")
-    private val h2Regex = Regex("""<h2>([^<]+)</h2>""")
+    private val h2Regex = Regex("""<h2\b[^>]*>([^<]+)</h2>""")
+    private val cardGridOpenRegex = Regex("""<div\b[^>]*class=["'][^"']*\bhg-card-grid\b[^"']*["'][^>]*>""")
+    private val divTokenRegex = Regex("""<div\b|</div>""", RegexOption.IGNORE_CASE)
+    private val panelNameAttrRegex = Regex("""data-channel-panel=["']([^"']+)["']""")
+    private val panelTotalAttrRegex = Regex("""data-panel-total=["'](\d+)["']""")
+    private val hiddenAttrRegex = Regex("""\bhidden(?:\s*=\s*["'][^"']*["'])?\b""")
     private val cardRegex = Regex("""<div class=["']hg-drama-card["'][\s\S]*?</div>\s*</div>\s*</div>""")
     private val topicRegex = Regex("""<a class=["']hg-topic-card["'][\s\S]*?</a>""")
 
@@ -365,6 +375,7 @@ object HomeHtmlFallback {
     private val topicMetaRegex = Regex("""class=["']hg-topic-card__meta["'][^>]*><span>([^<]+)</span>""")
     private val topicDescRegex = Regex("""class=["']hg-topic-card__desc["']>([^<]+)</p>""")
     private val tagTotalRegex = Regex("""全部[^·]+·\s*共\s*(\d+)\s*部""")
+    private val genericTotalRegex = Regex("""共\s*(\d+)\s*部""")
     private val tagIntroRegex = Regex("""class="hg-channel-page__intro">([^<]+)</p>""")
 
     fun parseHomeSectionsFromHtml(html: String): HomeSections? {
@@ -391,6 +402,75 @@ object HomeHtmlFallback {
         } else {
             null
         }
+    }
+
+    /**
+     * Extracts cards strictly from a single `.hg-card-grid` panel in SSR HTML.
+     * Channel pages embed multiple panels (`latest`, `hot`, `random`) in one document
+     * with inactive panels marked `hidden`; isolating the target panel ensures 1:1
+     * parity with what the website renders for each tab.
+     */
+    fun parseChannelPanelFromHtml(
+        html: String,
+        panelName: String? = null,
+        defaultCategory: DramaCategory = DramaCategory.DUANJU
+    ): HtmlPanelParseResult {
+        val matches = cardGridOpenRegex.findAll(html).toList()
+        if (matches.isEmpty()) {
+            val fallbackDramas = parseCardsFromSection(html, defaultCategory)
+            val fallbackTotal = (tagTotalRegex.find(html) ?: genericTotalRegex.find(html))
+                ?.groupValues?.get(1)?.toIntOrNull()
+            return HtmlPanelParseResult(dramas = fallbackDramas, total = fallbackTotal)
+        }
+
+        val targetIndex = when {
+            !panelName.isNullOrBlank() -> {
+                matches.indexOfFirst { m ->
+                    panelNameAttrRegex.find(m.value)?.groupValues?.get(1)
+                        ?.equals(panelName, ignoreCase = true) == true
+                }.takeIf { it >= 0 }
+                    ?: matches.indexOfFirst { isGridActive(it.value) }.takeIf { it >= 0 }
+                    ?: 0
+            }
+            else -> {
+                matches.indexOfFirst { isGridActive(it.value) }.takeIf { it >= 0 }
+                    ?: matches.indexOfFirst { !hiddenAttrRegex.containsMatchIn(it.value) }.takeIf { it >= 0 }
+                    ?: 0
+            }
+        }
+
+        val chosen = matches[targetIndex]
+        val contentStart = chosen.range.last + 1
+        val nextGridStart = matches.getOrNull(targetIndex + 1)?.range?.first ?: html.length
+        val innerHtml = extractDivInnerHtml(html, contentStart, nextGridStart)
+        val dramas = parseCardsFromSection(innerHtml, defaultCategory)
+        val panelTotal = panelTotalAttrRegex.find(chosen.value)?.groupValues?.get(1)?.toIntOrNull()
+            ?.takeIf { it > 0 }
+            ?: (tagTotalRegex.find(html) ?: genericTotalRegex.find(html))?.groupValues?.get(1)?.toIntOrNull()
+        return HtmlPanelParseResult(dramas = dramas, total = panelTotal)
+    }
+
+    private fun isGridActive(openTag: String): Boolean {
+        val hasActiveClass = openTag.contains("is-active")
+        val isHidden = hiddenAttrRegex.containsMatchIn(openTag)
+        return hasActiveClass && !isHidden
+    }
+
+    private fun extractDivInnerHtml(html: String, contentStart: Int, limitIndex: Int): String {
+        val boundedEnd = limitIndex.coerceIn(contentStart, html.length)
+        var depth = 1
+        for (token in divTokenRegex.findAll(html, contentStart)) {
+            if (token.range.first >= boundedEnd) break
+            if (token.value.startsWith("</", ignoreCase = true)) {
+                depth--
+                if (depth == 0) {
+                    return html.substring(contentStart, token.range.first)
+                }
+            } else {
+                depth++
+            }
+        }
+        return html.substring(contentStart, boundedEnd)
     }
 
     fun parseCardsFromSection(
@@ -424,7 +504,7 @@ object HomeHtmlFallback {
         val isOriginal = card.contains("原创") || defaultCategory == DramaCategory.ORIGINAL
         val category = when {
             defaultCategory == DramaCategory.ORIGINAL -> DramaCategory.ORIGINAL
-            tags.contains("漫剧") -> DramaCategory.MANJU
+            defaultCategory == DramaCategory.MANJU || tags.contains("漫剧") -> DramaCategory.MANJU
             else -> DramaCategory.DUANJU
         }
         val effectiveGenres = tags.ifEmpty { listOf("都市") }
@@ -469,9 +549,12 @@ object HomeHtmlFallback {
     }.distinctBy { it.id }.toList()
 
     fun parseTagPageFallback(html: String, tagName: String, slug: String): TagCatalogResult? {
-        val total = tagTotalRegex.find(html)?.groupValues?.get(1)?.toIntOrNull()
+        val panel = parseChannelPanelFromHtml(html, panelName = null, defaultCategory = DramaCategory.DUANJU)
+        val total = (tagTotalRegex.find(html) ?: genericTotalRegex.find(html))
+            ?.groupValues?.get(1)?.toIntOrNull()
+            ?: panel.total
         val intro = tagIntroRegex.find(html)?.groupValues?.get(1)?.trim()
-        val dramas = parseCardsFromSection(html).map {
+        val dramas = panel.dramas.map {
             it.copy(
                 genres = if (it.genres == listOf("都市")) listOf(tagName) else it.genres,
                 synopsis = intro ?: it.synopsis

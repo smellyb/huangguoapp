@@ -56,6 +56,12 @@ class CatalogRepository(
         forceRefresh: Boolean = false
     ): HomeSections = coroutineScope {
         val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
+        val htmlDef = async {
+            suspendRunCatching {
+                val html = apiClient.getText("$base/", ttlMs = CATALOG_TTL_MS, forceRefresh = forceRefresh)
+                HomeHtmlFallback.parseHomeSectionsFromHtml(html)
+            }.getOrNull()
+        }
         val homeDef = async {
             suspendRunCatching {
                 apiClient.getEnvelope(
@@ -81,92 +87,131 @@ class CatalogRepository(
                 fetchRankings(base, RankingType.HOT, page = 1, size = 8, forceRefresh = forceRefresh)
             }.getOrDefault(emptyList())
         }
+        val rotatedFeaturedDef = if (forceRefresh) {
+            async<List<Drama>> {
+                suspendRunCatching {
+                    fetchFreshFeaturedDramas(base, limit = 12)
+                }.getOrDefault(emptyList())
+            }
+        } else null
 
+        val htmlSections = htmlDef.await()
         val homePayload = homeDef.await()
         val origPayload = origDef.await()
         val hotList = hotDef.await()
+        val rotatedFeatured = rotatedFeaturedDef?.await().orEmpty()
 
-        val featured = homePayload?.featured.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
-        val latest = homePayload?.latest.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
-        val original = origPayload?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
-        val topics = homePayload?.topicRec.orEmpty().mapIndexed { i, t -> DramaMapper.transformTopicItem(t, i) }.distinctBy { it.id }
+        val apiFeatured = homePayload?.featured.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
+        val apiLatest = homePayload?.latest.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
+        val apiOriginal = origPayload?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
+        val apiTopics = homePayload?.topicRec.orEmpty().mapIndexed { i, t -> DramaMapper.transformTopicItem(t, i) }.distinctBy { it.id }
 
-        if (original.isNotEmpty() || featured.isNotEmpty() || latest.isNotEmpty() || hotList.isNotEmpty()) {
+        // Prefer live website SSR sections so homepage matches huangguoai.com 1:1
+        // and "精选推荐" is distinct from "热播短剧". On pull-to-refresh, rotate featured picks.
+        val original = htmlSections?.original?.takeIf { it.isNotEmpty() } ?: apiOriginal
+        val featured = rotatedFeatured.takeIf { it.isNotEmpty() }
+            ?: htmlSections?.featured?.takeIf { it.isNotEmpty() }
+            ?: apiFeatured
+        val latest = htmlSections?.latest?.takeIf { it.isNotEmpty() } ?: apiLatest
+        val hot = htmlSections?.hot?.takeIf { it.isNotEmpty() } ?: hotList.take(8)
+        val topics = apiTopics.ifEmpty { htmlSections?.topics.orEmpty() }
+
+        if (original.isNotEmpty() || featured.isNotEmpty() || latest.isNotEmpty() || hot.isNotEmpty()) {
             return@coroutineScope HomeSections(
                 original = original,
                 featured = featured,
                 latest = latest,
-                hot = hotList.take(8),
+                hot = hot,
                 topics = topics
             )
         }
 
-        // Secondary fallback: HTML parsing for HTML-only mirrors
-        val htmlFallback = suspendRunCatching {
-            val html = apiClient.getText("$base/", ttlMs = CATALOG_TTL_MS, forceRefresh = forceRefresh)
-            HomeHtmlFallback.parseHomeSectionsFromHtml(html)
-        }.getOrNull()
-        if (htmlFallback != null) {
-            return@coroutineScope htmlFallback
+        throw IllegalStateException("无法获取首页数据，请检查网络连接或切换其他线路")
+    }
+
+    suspend fun fetchFreshFeaturedDramas(
+        baseUrl: String,
+        excludeIds: Set<String> = emptySet(),
+        limit: Int = 12
+    ): List<Drama> {
+        val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
+        val nonce = System.currentTimeMillis()
+
+        val randomHtmlCards = suspendRunCatching {
+            val html = apiClient.getText(
+                url = "$base/ai-duanju/random/?_t=$nonce",
+                ttlMs = 0L,
+                forceRefresh = true
+            )
+            HomeHtmlFallback.parseChannelPanelFromHtml(
+                html = html,
+                panelName = "random",
+                defaultCategory = DramaCategory.DUANJU
+            ).dramas
+        }.getOrDefault(emptyList())
+
+        val candidates = if (randomHtmlCards.isNotEmpty()) {
+            randomHtmlCards
+        } else {
+            val randomTag = OfficialCatalogDefaults.POPULAR_TAGS.random()
+            suspendRunCatching {
+                val url = buildTagApiUrl(base, randomTag, page = 1, size = limit.coerceAtLeast(12), sortMode = "random", nonce = nonce)
+                apiClient.getEnvelope(
+                    url = url,
+                    dataSerializer = VideosListPayload.serializer(),
+                    ttlMs = 0L,
+                    forceRefresh = true
+                )?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
+            }.getOrDefault(emptyList())
         }
 
-        throw IllegalStateException("无法获取首页数据，请检查网络连接或切换其他线路")
+        return prioritizeFreshItems(candidates, excludeIds, limit)
     }
 
     suspend fun fetchChannelDramas(
         baseUrl: String,
         channel: DramaCategory,
         page: Int = 1,
-        sortMode: String = "new", // "new" | "hot" | "random" | "recommended"
+        sortMode: String = "hot", // "hot" | "latest" | "random" | "all" | "manju" | "duanju"
         subFilter: String? = null,
         size: Int = 24,
         forceRefresh: Boolean = false
     ): ChannelDramasResult {
         val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
+        val effectiveSub = subFilter ?: sortMode
+        val isRandom = effectiveSub == "random" || effectiveSub == "recommended"
+        val nonce = if (isRandom) System.currentTimeMillis() else null
 
-        // Original website's "精选推荐" tab on AI短剧 / AI漫剧 uses /{route}/random/
-        val isRandomRecommended = (subFilter == "random" || subFilter == "recommended" || sortMode == "random" || sortMode == "recommended") &&
-            (channel == DramaCategory.DUANJU || channel == DramaCategory.MANJU)
-        if (isRandomRecommended && page == 1) {
-            val htmlCards = suspendRunCatching {
+        val htmlSpec = buildChannelHtmlSpec(base, channel, effectiveSub, page, nonce)
+        if (htmlSpec != null) {
+            val panelResult = suspendRunCatching {
                 val html = apiClient.getText(
-                    url = "$base/${channel.route}/random/",
-                    ttlMs = DETAIL_TTL_MS,
-                    forceRefresh = forceRefresh
+                    url = htmlSpec.url,
+                    ttlMs = if (isRandom) 0L else DETAIL_TTL_MS,
+                    forceRefresh = forceRefresh || isRandom
                 )
-                HomeHtmlFallback.parseCardsFromSection(html, channel)
-            }.getOrNull().orEmpty()
-            if (htmlCards.isNotEmpty()) {
-                return ChannelDramasResult(
-                    dramas = htmlCards,
-                    total = htmlCards.size,
-                    page = 1,
-                    hasMore = false
+                HomeHtmlFallback.parseChannelPanelFromHtml(
+                    html = html,
+                    panelName = htmlSpec.panelName,
+                    defaultCategory = htmlSpec.defaultCategory
                 )
-            }
-            val recItems = suspendRunCatching {
-                apiClient.getEnvelope(
-                    url = "$base/api/home/recommends?page=1&size=$size",
-                    dataSerializer = VideosListPayload.serializer(),
-                    ttlMs = DETAIL_TTL_MS,
-                    forceRefresh = forceRefresh
-                )?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }
-                    .filter { it.category == channel }
-                    .distinctBy { it.id }
-            }.getOrDefault(emptyList())
-            if (recItems.isNotEmpty()) {
+            }.getOrNull()
+            if (panelResult != null && panelResult.dramas.isNotEmpty()) {
+                val items = panelResult.dramas
+                val total = (panelResult.total ?: items.size).coerceAtLeast(items.size)
+                val hasMore = panelResult.total != null && page * items.size < total
                 return ChannelDramasResult(
-                    dramas = recItems,
-                    total = recItems.size,
-                    page = 1,
-                    hasMore = false
+                    dramas = items,
+                    total = total,
+                    page = page,
+                    hasMore = hasMore
                 )
             }
         }
 
-        val effectiveSort = when (subFilter) {
+        val effectiveSort = when (effectiveSub) {
             "hot", "recommended", "random" -> "hot"
-            "latest", "all", "manju", "duanju" -> "new"
+            "latest", "new", "all", "manju", "duanju" -> "new"
             else -> if (sortMode == "hot" || sortMode == "recommended" || sortMode == "random") "hot" else "new"
         }
 
@@ -192,8 +237,8 @@ class CatalogRepository(
                 }
                 DramaCategory.ORIGINAL -> {
                     add("is_original=1")
-                    if (subFilter == "manju") add("cate_id=25")
-                    else if (subFilter == "duanju") add("cate_id=24")
+                    if (effectiveSub == "manju") add("cate_id=25")
+                    else if (effectiveSub == "duanju") add("cate_id=24")
                     add("sort=$effectiveSort")
                 }
                 DramaCategory.RANKINGS -> add("sort=hot")
@@ -309,14 +354,45 @@ class CatalogRepository(
         baseUrl: String,
         tag: String,
         page: Int = 1,
-        size: Int = 36
+        size: Int = 24,
+        sortMode: String = TAG_SORT_DEFAULT,
+        forceRefresh: Boolean = false
     ): TagCatalogResult? {
         val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
         val slug = DramaMapper.getTagSlug(tag)
         val tagName = DramaMapper.getTagNameBySlug(tag)
-        val url = "$base/api/videos/tag/${encodePathSegment(tagName)}?page=$page&size=$size"
+        val normalizedSort = normalizeTagSort(sortMode)
+
+        // Default mode aligns 1:1 with the website's SSR /tag/{slug}/?page=N page
+        if (normalizedSort == TAG_SORT_DEFAULT) {
+            val html = suspendRunCatching {
+                apiClient.getText(
+                    url = buildTagPageHtmlUrl(base, slug, page),
+                    ttlMs = CATALOG_TTL_MS,
+                    forceRefresh = forceRefresh
+                )
+            }.getOrNull()
+            val htmlResult = html?.let { HomeHtmlFallback.parseTagPageFallback(it, tagName, slug) }
+            if (htmlResult != null) return htmlResult
+        }
+
+        val isRandom = normalizedSort == TAG_SORT_RANDOM
+        val nonce = if (isRandom) System.currentTimeMillis() else null
+        val url = buildTagApiUrl(
+            base = base,
+            tagName = tagName,
+            page = page,
+            size = size,
+            sortMode = normalizedSort,
+            nonce = nonce
+        )
         val jsonResult = suspendRunCatching {
-            val data = apiClient.getEnvelope(url, VideosListPayload.serializer(), ttlMs = CATALOG_TTL_MS)
+            val data = apiClient.getEnvelope(
+                url = url,
+                dataSerializer = VideosListPayload.serializer(),
+                ttlMs = if (isRandom) 0L else CATALOG_TTL_MS,
+                forceRefresh = forceRefresh || isRandom
+            )
             val items = data?.items.orEmpty()
             if (items.isNotEmpty()) {
                 val dramas = items.map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
@@ -330,10 +406,17 @@ class CatalogRepository(
         }.getOrNull()
         if (jsonResult != null) return jsonResult
 
-        val html = suspendRunCatching {
-            apiClient.getText("$base/tag/${encodePathSegment(slug)}/", ttlMs = CATALOG_TTL_MS)
-        }.getOrNull() ?: return null
-        return HomeHtmlFallback.parseTagPageFallback(html, tagName, slug)
+        if (normalizedSort != TAG_SORT_DEFAULT) {
+            val html = suspendRunCatching {
+                apiClient.getText(
+                    url = buildTagPageHtmlUrl(base, slug, page),
+                    ttlMs = CATALOG_TTL_MS,
+                    forceRefresh = forceRefresh
+                )
+            }.getOrNull() ?: return null
+            return HomeHtmlFallback.parseTagPageFallback(html, tagName, slug)
+        }
+        return null
     }
 
     suspend fun fetchOfficialTags(baseUrl: String): List<OfficialTagCategory> {
@@ -436,12 +519,126 @@ class CatalogRepository(
         }
     }
 
-    private fun encodePathSegment(seg: String): String =
-        URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
+    data class ChannelHtmlSpec(
+        val url: String,
+        val panelName: String,
+        val defaultCategory: DramaCategory
+    )
 
     companion object {
         private const val CATALOG_TTL_MS = 2 * 60 * 1000L
         private const val DETAIL_TTL_MS = 60 * 1000L
         private const val TAGS_TTL_MS = 10 * 60 * 1000L
+
+        const val TAG_SORT_DEFAULT = "default"
+        const val TAG_SORT_HOT = "hot"
+        const val TAG_SORT_LATEST = "latest"
+        const val TAG_SORT_RANDOM = "random"
+
+        fun normalizeTagSort(sortMode: String?): String = when (sortMode?.trim()?.lowercase()) {
+            TAG_SORT_HOT -> TAG_SORT_HOT
+            TAG_SORT_LATEST, "new" -> TAG_SORT_LATEST
+            TAG_SORT_RANDOM -> TAG_SORT_RANDOM
+            else -> TAG_SORT_DEFAULT
+        }
+
+        fun buildChannelHtmlSpec(
+            base: String,
+            channel: DramaCategory,
+            subFilter: String?,
+            page: Int = 1,
+            nonce: Long? = null
+        ): ChannelHtmlSpec? {
+            val normalizedBase = DramaMapper.normalizeBaseUrl(base)
+            val safePage = page.coerceAtLeast(1)
+            val sub = subFilter?.trim()?.lowercase().orEmpty()
+            return when (channel) {
+                DramaCategory.ORIGINAL -> when (sub) {
+                    "manju", "comic" -> ChannelHtmlSpec(
+                        url = "$normalizedBase/original/manju/?page=$safePage",
+                        panelName = "comic",
+                        defaultCategory = DramaCategory.ORIGINAL
+                    )
+                    "duanju", "short" -> ChannelHtmlSpec(
+                        url = "$normalizedBase/original/duanju/?page=$safePage",
+                        panelName = "short",
+                        defaultCategory = DramaCategory.ORIGINAL
+                    )
+                    else -> ChannelHtmlSpec(
+                        url = "$normalizedBase/original/?page=$safePage",
+                        panelName = "drama",
+                        defaultCategory = DramaCategory.ORIGINAL
+                    )
+                }
+                DramaCategory.DUANJU, DramaCategory.MANJU -> when (sub) {
+                    "latest", "new" -> ChannelHtmlSpec(
+                        url = "$normalizedBase/${channel.route}/?page=$safePage",
+                        panelName = "latest",
+                        defaultCategory = channel
+                    )
+                    "random", "recommended" -> {
+                        val suffix = if (nonce != null) "&_t=$nonce" else ""
+                        ChannelHtmlSpec(
+                            url = "$normalizedBase/${channel.route}/random/?page=$safePage$suffix",
+                            panelName = "random",
+                            defaultCategory = channel
+                        )
+                    }
+                    else -> ChannelHtmlSpec(
+                        url = "$normalizedBase/${channel.route}/hot/?page=$safePage",
+                        panelName = "hot",
+                        defaultCategory = channel
+                    )
+                }
+                else -> null
+            }
+        }
+
+        fun buildTagPageHtmlUrl(base: String, slug: String, page: Int = 1): String {
+            val normalizedBase = DramaMapper.normalizeBaseUrl(base)
+            val safePage = page.coerceAtLeast(1)
+            val encodedSlug = encodePathSegment(slug)
+            return if (safePage > 1) "$normalizedBase/tag/$encodedSlug/?page=$safePage"
+            else "$normalizedBase/tag/$encodedSlug/"
+        }
+
+        fun buildTagApiUrl(
+            base: String,
+            tagName: String,
+            page: Int = 1,
+            size: Int = 24,
+            sortMode: String = TAG_SORT_DEFAULT,
+            nonce: Long? = null
+        ): String {
+            val normalizedBase = DramaMapper.normalizeBaseUrl(base)
+            val safePage = page.coerceAtLeast(1)
+            val normalizedSort = normalizeTagSort(sortMode)
+            val params = buildList {
+                add("page=$safePage")
+                add("size=$size")
+                if (normalizedSort != TAG_SORT_DEFAULT) {
+                    add("sort=$normalizedSort")
+                }
+                if (nonce != null) {
+                    add("_t=$nonce")
+                }
+            }
+            return "$normalizedBase/api/videos/tag/${encodePathSegment(tagName)}?${params.joinToString("&")}"
+        }
+
+        fun prioritizeFreshItems(
+            candidates: List<Drama>,
+            excludeIds: Set<String>,
+            limit: Int
+        ): List<Drama> {
+            val unique = candidates.distinctBy { it.id }
+            if (unique.isEmpty() || excludeIds.isEmpty()) return unique.take(limit)
+            val fresh = unique.filterNot { it.id in excludeIds }
+            val fallback = unique.filter { it.id in excludeIds }
+            return (fresh + fallback).take(limit)
+        }
+
+        private fun encodePathSegment(seg: String): String =
+            URLEncoder.encode(seg, "UTF-8").replace("+", "%20")
     }
 }

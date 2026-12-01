@@ -30,7 +30,7 @@ data class PlayerUiState(
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val playbackRate: Float = 1.0f,
-    val fitMode: FitMode = FitMode.AUTO,
+    val fitMode: FitMode = FitMode.CONTAIN,
     val retryToken: Int = 0,
     val error: PlaybackFailureInfo? = null,
     val lifecycleNotice: String? = null

@@ -806,9 +806,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     isSyncing = false
                 )
             }
+            val hostLabel = synced.sourceUrl?.let { raw ->
+                runCatching { java.net.URI(raw).host }.getOrNull()
+            }
+            val totalCount = testedDirect.size + testedPerm.size
             showToast(
-                if (synced.fromRemote) "已从发布页同步最新线路"
-                else "发布页同步失败，使用本地备用线路"
+                if (synced.fromRemote) {
+                    if (!hostLabel.isNullOrBlank()) "已从 $hostLabel 同步 $totalCount 条线路"
+                    else "已从发布页同步 $totalCount 条最新线路"
+                } else {
+                    "发布页同步失败，使用本地备用线路"
+                }
             )
         }
     }

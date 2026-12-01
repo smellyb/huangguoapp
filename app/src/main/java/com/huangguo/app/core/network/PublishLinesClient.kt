@@ -10,16 +10,19 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
+import java.net.URI
 import java.util.concurrent.TimeUnit
 
 data class PublishLinesSyncResult(
     val direct: List<ServerLine>,
     val permanent: List<ServerLine>,
     val fromRemote: Boolean,
-    val sourceUrl: String? = null
+    val sourceUrl: String? = null,
+    val discoveredFormat: String? = null
 )
 
 data class LatencyResult(
@@ -28,69 +31,87 @@ data class LatencyResult(
     val error: String? = null
 )
 
+/**
+ * Multi-format publish page auto-discovery & line speed probe client.
+ *
+ * Automatically recognizes all Huangguo publish ecosystems:
+ * 1. Classic `publish.js` (`SPEED_LINES` / `PERMANENT_DOMAINS` arrays)
+ * 2. Cloudflare Pages wildcard `publish.js` (`urls = [...]` + `subdomains = [...]`)
+ * 3. HTML publish mirrors (`data-url="https://..."`, e.g. `huangguoai.ai` / `hgai15.com`)
+ * 4. Plain-text / Markdown README link mirrors (e.g. GitLab raw README)
+ */
 class PublishLinesClient(
     private val baseOkHttpClient: OkHttpClient
 ) {
     private val probeClient: OkHttpClient by lazy {
         baseOkHttpClient.newBuilder()
-            .connectTimeout(4500, TimeUnit.MILLISECONDS)
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
             .readTimeout(4500, TimeUnit.MILLISECONDS)
-            .callTimeout(5000, TimeUnit.MILLISECONDS)
+            .callTimeout(5500, TimeUnit.MILLISECONDS)
             .build()
     }
 
     suspend fun syncFromPublishPage(customPublishUrl: String? = null): PublishLinesSyncResult {
         val candidates = buildPublishCandidates(customPublishUrl)
-        for (src in candidates) {
-            try {
-                val req = Request.Builder().url(src).get().build()
-                val response = probeClient.newCall(req).awaitResponse()
-                val body = withContext(Dispatchers.IO) {
-                    response.use { res ->
-                        if (res.isSuccessful) res.body?.string() else null
-                    }
-                }
-                if (body.isNullOrBlank()) continue
-
-                val parsed = parsePublishScript(body)
-                if (parsed != null && (parsed.first.isNotEmpty() || parsed.second.isNotEmpty())) {
-                    return PublishLinesSyncResult(
-                        direct = parsed.first.ifEmpty { DEFAULT_SPEED_LINES },
-                        permanent = parsed.second.ifEmpty { DEFAULT_PERMANENT_DOMAINS },
-                        fromRemote = true,
-                        sourceUrl = src
-                    )
-                }
-
-                // If the custom URL returned HTML, check for referenced script like <script src="...publish.js">
-                val discoveredScript = extractPublishScriptUrlFromHtml(src, body)
-                if (discoveredScript != null && discoveredScript !in candidates) {
-                    val scriptReq = Request.Builder().url(discoveredScript).get().build()
-                    val scriptRes = probeClient.newCall(scriptReq).awaitResponse()
-                    val scriptBody = withContext(Dispatchers.IO) {
-                        scriptRes.use { res -> if (res.isSuccessful) res.body?.string() else null }
-                    }
-                    val fromDiscovered = scriptBody?.let { parsePublishScript(it) }
-                    if (fromDiscovered != null && (fromDiscovered.first.isNotEmpty() || fromDiscovered.second.isNotEmpty())) {
-                        return PublishLinesSyncResult(
-                            direct = fromDiscovered.first.ifEmpty { DEFAULT_SPEED_LINES },
-                            permanent = fromDiscovered.second.ifEmpty { DEFAULT_PERMANENT_DOMAINS },
+        val result = withTimeoutOrNull(SYNC_TOTAL_BUDGET_MS) {
+            for (src in candidates) {
+                try {
+                    val body = fetchTextBody(src) ?: continue
+                    val directParsed = parsePublishContent(body, src)
+                    if (directParsed != null) {
+                        val (direct, permanent, format) = directParsed
+                        return@withTimeoutOrNull PublishLinesSyncResult(
+                            direct = direct.ifEmpty { DEFAULT_SPEED_LINES },
+                            permanent = permanent.ifEmpty { DEFAULT_PERMANENT_DOMAINS },
                             fromRemote = true,
-                            sourceUrl = discoveredScript
+                            sourceUrl = src,
+                            discoveredFormat = format
                         )
                     }
+
+                    // If an HTML page referenced a publish script like <script src="...publish.js">, follow it
+                    val discoveredScript = extractPublishScriptUrlFromHtml(src, body)
+                    if (discoveredScript != null && discoveredScript !in candidates) {
+                        val scriptBody = fetchTextBody(discoveredScript)
+                        val fromScript = scriptBody?.let { parsePublishContent(it, discoveredScript) }
+                        if (fromScript != null) {
+                            val (direct, permanent, format) = fromScript
+                            return@withTimeoutOrNull PublishLinesSyncResult(
+                                direct = direct.ifEmpty { DEFAULT_SPEED_LINES },
+                                permanent = permanent.ifEmpty { DEFAULT_PERMANENT_DOMAINS },
+                                fromRemote = true,
+                                sourceUrl = discoveredScript,
+                                discoveredFormat = format
+                            )
+                        }
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    // try next publish source
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (_: Exception) {
-                // try next publish source
             }
+            null
         }
-        return PublishLinesSyncResult(
+        return result ?: PublishLinesSyncResult(
             direct = DEFAULT_SPEED_LINES,
             permanent = DEFAULT_PERMANENT_DOMAINS,
             fromRemote = false
         )
+    }
+
+    private suspend fun fetchTextBody(url: String): String? {
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", BROWSER_UA)
+            .get()
+            .build()
+        val response = probeClient.newCall(req).awaitResponse()
+        return withContext(Dispatchers.IO) {
+            response.use { res ->
+                if (res.isSuccessful) res.body?.string()?.takeIf { it.isNotBlank() } else null
+            }
+        }
     }
 
     fun buildPublishCandidates(customPublishUrl: String?): List<String> {
@@ -99,8 +120,12 @@ class PublishLinesClient(
             !raw.trimEnd('/').equals(OfficialCatalogDefaults.PUBLISH_PAGE_URL.trimEnd('/'), ignoreCase = true)
         return buildList {
             if (raw.startsWith("http://") || raw.startsWith("https://")) {
-                val pathOnly = raw.substringBefore("?").substringBefore("#")
-                if (pathOnly.endsWith(".js", ignoreCase = true)) {
+                val pathOnly = raw.substringBefore("?").substringBefore("#").lowercase()
+                val isDirectFile = pathOnly.endsWith(".js") ||
+                    pathOnly.endsWith(".md") ||
+                    pathOnly.endsWith(".txt") ||
+                    pathOnly.endsWith(".json")
+                if (isDirectFile) {
                     add(raw)
                 } else {
                     val base = raw.trimEnd('/')
@@ -110,7 +135,9 @@ class PublishLinesClient(
             }
             if (!isCustom) {
                 add("${OfficialCatalogDefaults.PUBLISH_PAGE_URL}publish.js")
-                add("${OfficialCatalogDefaults.PUBLISH_PAGE_FALLBACK}publish.js")
+                addAll(OfficialCatalogDefaults.PUBLISH_CF_PAGES_JS)
+                addAll(OfficialCatalogDefaults.PUBLISH_HTML_MIRRORS)
+                addAll(OfficialCatalogDefaults.PUBLISH_LINK_MIRRORS)
             }
         }.distinct()
     }
@@ -121,8 +148,217 @@ class PublishLinesClient(
         val src = match.groupValues[1].trim()
         if (src.isEmpty()) return null
         return runCatching {
-            java.net.URI(pageUrl).resolve(src).toString()
+            URI(pageUrl).resolve(src).toString()
         }.getOrNull()
+    }
+
+    /**
+     * Unified multi-format parser returning `(directLines, permanentLines, formatLabel)`.
+     */
+    fun parsePublishContent(
+        rawContent: String,
+        sourceUrl: String = ""
+    ): Triple<List<ServerLine>, List<ServerLine>, String>? {
+        // 1. Classic publish.js with SPEED_LINES & PERMANENT_DOMAINS
+        parsePublishScript(rawContent)?.let { (direct, perm) ->
+            return Triple(direct, perm, "publish.js")
+        }
+
+        // 2. Cloudflare Pages wildcard publish.js with urls = [...] & subdomains = [...]
+        parseWildcardPublishJs(rawContent)?.let { (direct, perm) ->
+            return Triple(direct, perm, "wildcard-js")
+        }
+
+        // 3. HTML publish mirror with data-url="https://..."
+        parseHtmlDataUrlMirror(rawContent)?.let { (direct, perm) ->
+            return Triple(direct, perm, "html-mirror")
+        }
+
+        // 4. Plain-text / Markdown link scan (README.md, raw text, or HTML anchor fallback)
+        if (!sourceUrl.substringBefore("?").endsWith(".js", ignoreCase = true) ||
+            rawContent.contains("http://") || rawContent.contains("https://")
+        ) {
+            parsePlainLinksMirror(rawContent)?.let { (direct, perm) ->
+                return Triple(direct, perm, "link-scan")
+            }
+        }
+
+        return null
+    }
+
+    fun parsePublishScript(jsCode: String): Pair<List<ServerLine>, List<ServerLine>>? {
+        val direct = parseJsLineArray(
+            jsCode = jsCode,
+            varName = "SPEED_LINES",
+            idPrefix = "speed-remote-",
+            category = "direct",
+            defaultNamePrefix = "国内直连线路 ",
+            defaultTag = "推荐",
+            defaultBaseMs = 25
+        )
+        val permanent = parseJsLineArray(
+            jsCode = jsCode,
+            varName = "PERMANENT_DOMAINS",
+            idPrefix = "perm-remote-",
+            category = "permanent",
+            defaultNamePrefix = "官方主入口 ",
+            defaultTag = "主域",
+            defaultBaseMs = 35
+        )
+        return if (direct.isNotEmpty() || permanent.isNotEmpty()) direct to permanent else null
+    }
+
+    /**
+     * Parses Cloudflare Pages `publish.js` format:
+     * `const urls = ['zekpkeusp.cc', 'kplsifomz.cc']; const subdomains = ['a1b2', 'c3d4'];`
+     */
+    fun parseWildcardPublishJs(jsCode: String): Pair<List<ServerLine>, List<ServerLine>>? {
+        val urlsMatch = WILDCARD_URLS_REGEX.find(jsCode) ?: return null
+        val rawUrls = QUOTED_STRING_REGEX.findAll(urlsMatch.groupValues[1])
+            .map { it.groupValues[1].trim() }
+            .filter { it.isNotBlank() }
+            .toList()
+        if (rawUrls.isEmpty()) return null
+
+        val subdomains = WILDCARD_SUBS_REGEX.find(jsCode)?.let { m ->
+            QUOTED_STRING_REGEX.findAll(m.groupValues[1])
+                .map { it.groupValues[1].trim().trim('.') }
+                .filter { it.isNotBlank() && it.all { ch -> ch.isLetterOrDigit() || ch == '-' } }
+                .distinct()
+                .toList()
+        }.orEmpty()
+
+        val expandedOrigins = linkedSetOf<String>()
+        rawUrls.forEachIndexed { idx, rawEntry ->
+            val cleanedHost = rawEntry
+                .removePrefix("https://")
+                .removePrefix("http://")
+                .substringBefore("/")
+                .trim()
+                .lowercase()
+            if (cleanedHost.isEmpty() || !cleanedHost.contains(".")) return@forEachIndexed
+            if (isIgnoredHost(cleanedHost)) return@forEachIndexed
+
+            val labelCount = cleanedHost.split('.').size
+            if (subdomains.isNotEmpty() && labelCount == 2 && !isPermanentBrandHost(cleanedHost)) {
+                val pickCount = minOf(WILDCARD_SUBS_PER_BASE, subdomains.size)
+                for (offset in 0 until pickCount) {
+                    val sub = subdomains[(idx * pickCount + offset) % subdomains.size]
+                    expandedOrigins.add("https://$sub.$cleanedHost")
+                }
+            } else {
+                expandedOrigins.add("https://$cleanedHost")
+            }
+        }
+
+        return classifyDiscoveredOrigins(expandedOrigins, idPrefix = "cf")
+    }
+
+    /**
+     * Parses HTML mirror pages containing `data-url="https://..."` attributes
+     * (e.g. `https://huangguoai.ai/`, `https://hgai15.com/`).
+     */
+    fun parseHtmlDataUrlMirror(html: String): Pair<List<ServerLine>, List<ServerLine>>? {
+        val origins = linkedSetOf<String>()
+        for (match in DATA_URL_REGEX.findAll(html)) {
+            normalizeOrigin(match.groupValues[1])?.let { origin ->
+                if (!isIgnoredHost(extractHost(origin))) {
+                    origins.add(origin)
+                }
+            }
+        }
+        return classifyDiscoveredOrigins(origins, idPrefix = "html")
+    }
+
+    /**
+     * Scans plain-text / Markdown / README mirrors for valid HTTPS origins while
+     * filtering out social channels, code hosting, CDNs, and static assets.
+     */
+    fun parsePlainLinksMirror(content: String): Pair<List<ServerLine>, List<ServerLine>>? {
+        val origins = linkedSetOf<String>()
+        for (match in PLAIN_URL_REGEX.findAll(content)) {
+            val rawUrl = match.value.trimEnd('.', ',', ';', ')', ']', '"', '\'', '>')
+            val pathOnly = rawUrl.substringBefore("?").substringBefore("#").lowercase()
+            if (IGNORED_ASSET_EXTENSIONS.any { pathOnly.endsWith(it) }) continue
+            val origin = normalizeOrigin(rawUrl) ?: continue
+            val host = extractHost(origin)
+            if (isIgnoredHost(host)) continue
+            origins.add(origin)
+        }
+        return classifyDiscoveredOrigins(origins, idPrefix = "link")
+    }
+
+    private fun classifyDiscoveredOrigins(
+        origins: Collection<String>,
+        idPrefix: String
+    ): Pair<List<ServerLine>, List<ServerLine>>? {
+        if (origins.isEmpty()) return null
+        val direct = mutableListOf<ServerLine>()
+        val permanent = mutableListOf<ServerLine>()
+
+        origins.forEach { origin ->
+            val host = extractHost(origin)
+            if (isPermanentBrandHost(host)) {
+                val idx = permanent.size + 1
+                permanent.add(
+                    ServerLine(
+                        id = "perm-$idPrefix-$idx",
+                        name = "官方主入口 ${idx.toString().padStart(2, '0')}",
+                        url = origin,
+                        category = "permanent",
+                        tag = "主域",
+                        baseMs = 35,
+                        isOfficial = true
+                    )
+                )
+            } else {
+                val idx = direct.size + 1
+                direct.add(
+                    ServerLine(
+                        id = "speed-$idPrefix-$idx",
+                        name = "国内直连线路 ${idx.toString().padStart(2, '0')}",
+                        url = origin,
+                        category = "direct",
+                        tag = "自动发现",
+                        baseMs = 28,
+                        isOfficial = true
+                    )
+                )
+            }
+        }
+
+        return if (direct.isNotEmpty() || permanent.isNotEmpty()) {
+            direct.take(12) to permanent.take(8)
+        } else null
+    }
+
+    private fun normalizeOrigin(rawUrl: String): String? {
+        return runCatching {
+            val uri = URI(rawUrl.trim())
+            val scheme = uri.scheme?.lowercase() ?: return null
+            if (scheme != "http" && scheme != "https") return null
+            val host = uri.host?.lowercase()?.takeIf { it.contains(".") } ?: return null
+            val portPart = if (uri.port > 0 && uri.port != 80 && uri.port != 443) ":${uri.port}" else ""
+            "$scheme://$host$portPart"
+        }.getOrNull()
+    }
+
+    private fun extractHost(origin: String): String =
+        runCatching { URI(origin).host?.lowercase().orEmpty() }.getOrDefault("")
+
+    private fun isPermanentBrandHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h == "huangguoai.com" ||
+            h == "huangguoai.ai" ||
+            h == "huangguoai.me" ||
+            h.matches(Regex("""^hgai\d+\.(com|net|org|ai)$""")) ||
+            h.matches(Regex("""^huangguo\d*\.(com|net|org|ai|me)$"""))
+    }
+
+    private fun isIgnoredHost(host: String): Boolean {
+        val h = host.lowercase()
+        if (h.isBlank() || !h.contains(".") || h == "localhost") return true
+        return IGNORED_HOST_SUFFIXES.any { suffix -> h == suffix || h.endsWith(".$suffix") }
     }
 
     suspend fun testLineLatency(rawUrl: String): LatencyResult {
@@ -176,28 +412,6 @@ class PublishLinesClient(
         }.awaitAll()
     }
 
-    fun parsePublishScript(jsCode: String): Pair<List<ServerLine>, List<ServerLine>>? {
-        val direct = parseJsLineArray(
-            jsCode = jsCode,
-            varName = "SPEED_LINES",
-            idPrefix = "speed-remote-",
-            category = "direct",
-            defaultNamePrefix = "国内直连线路 ",
-            defaultTag = "推荐",
-            defaultBaseMs = 25
-        )
-        val permanent = parseJsLineArray(
-            jsCode = jsCode,
-            varName = "PERMANENT_DOMAINS",
-            idPrefix = "perm-remote-",
-            category = "permanent",
-            defaultNamePrefix = "官方主入口 ",
-            defaultTag = "主域",
-            defaultBaseMs = 35
-        )
-        return if (direct.isNotEmpty() || permanent.isNotEmpty()) direct to permanent else null
-    }
-
     private fun parseJsLineArray(
         jsCode: String,
         varName: String,
@@ -210,7 +424,6 @@ class PublishLinesClient(
         val match = Regex("""(?:const|let|var)\s+$varName\s*=\s*(\[[\s\S]*?\])\s*;?""").find(jsCode)
             ?: return emptyList()
         val arrayLiteral = match.groupValues[1]
-        // Convert JS object literal keys/single quotes to JSON safely for standard publish.js format
         val jsonText = arrayLiteral
             .replace(TRAILING_COMMA_REGEX, "$1")
             .replace(UNQUOTED_KEY_REGEX, "$1\"$2\":")
@@ -246,8 +459,28 @@ class PublishLinesClient(
     }
 
     companion object {
+        private const val SYNC_TOTAL_BUDGET_MS = 18_000L
+        private const val WILDCARD_SUBS_PER_BASE = 2
+        private const val BROWSER_UA =
+            "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"
+
         private val TRAILING_COMMA_REGEX = Regex(""",\s*([}\]])""")
         private val UNQUOTED_KEY_REGEX = Regex("""([{\[,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:""")
+        private val WILDCARD_URLS_REGEX = Regex("""(?:(?:const|let|var)\s+)?urls\s*=\s*\[([\s\S]*?)\]""")
+        private val WILDCARD_SUBS_REGEX = Regex("""(?:(?:const|let|var)\s+)?subdomains\s*=\s*\[([\s\S]*?)\]""")
+        private val QUOTED_STRING_REGEX = Regex("""['"]([^'"]+)['"]""")
+        private val DATA_URL_REGEX = Regex("""data-url\s*=\s*["'](https?://[^"']+)["']""", RegexOption.IGNORE_CASE)
+        private val PLAIN_URL_REGEX = Regex("""https?://[a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%-]+""")
+
+        private val IGNORED_ASSET_EXTENSIONS = listOf(
+            ".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".woff", ".woff2", ".ttf", ".apk"
+        )
+        private val IGNORED_HOST_SUFFIXES = setOf(
+            "github.com", "github.io", "githubusercontent.com", "gitlab.com", "pages.dev",
+            "cloudflare.com", "cloudflareinsights.com", "jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com",
+            "t.me", "telegram.me", "x.com", "twitter.com", "tiktok.com", "youtube.com", "youtu.be",
+            "google.com", "googleapis.com", "gstatic.com", "w3.org", "schema.org", "apple.com", "android.com"
+        )
 
         val DEFAULT_SPEED_LINES: List<ServerLine> = listOf(
             ServerLine("speed-1", "国内直连线路 01 (极速免翻)", "https://zv8c.zekpkeusp.cc", "direct", "推荐", 22),
@@ -279,7 +512,7 @@ class PublishLinesClient(
                 return matched.name.substringBefore(" ").ifBlank { matched.name }
             }
             return runCatching {
-                java.net.URI(baseUrl).host?.takeIf { it.isNotBlank() } ?: "自定义"
+                URI(baseUrl).host?.takeIf { it.isNotBlank() } ?: "自定义"
             }.getOrDefault("自定义")
         }
     }

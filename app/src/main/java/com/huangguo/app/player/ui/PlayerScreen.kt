@@ -11,9 +11,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -35,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.PlaylistPlay
+import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Download
@@ -92,6 +92,7 @@ import com.huangguo.app.data.model.QualityPreference
 import com.huangguo.app.data.repository.PlaybackRepository
 import com.huangguo.app.player.driver.PlayerController
 import com.huangguo.app.ui.theme.tabular
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -170,14 +171,16 @@ fun PlayerScreen(
     var showEpisodeSheet by remember { mutableStateOf(false) }
     var showMoreSheet by remember { mutableStateOf(false) }
     var speedBoostActive by remember { mutableStateOf(false) }
-    var fitMode by remember { mutableStateOf(FitMode.AUTO) }
+    var fitMode by remember { mutableStateOf(FitMode.CONTAIN) }
 
-    // Seek & Brightness / Volume HUD state
+    // Seek, Brightness/Volume, Double-Tap & Episode Swipe HUD state
     var isSeekingGesture by remember { mutableStateOf(false) }
     var seekTargetSec by remember { mutableDoubleStateOf(0.0) }
     var seekDeltaSec by remember { mutableDoubleStateOf(0.0) }
 
     var activeAdjustHud by remember { mutableStateOf<Pair<Boolean, Float>?>(null) } // isBrightness to fraction
+    var playPausePulse by remember { mutableStateOf<Boolean?>(null) }
+    var episodeSwipeHint by remember { mutableStateOf<Boolean?>(null) } // true = next, false = prev
     var containerWidthPx by remember { mutableFloatStateOf(1080f) }
     var containerHeightPx by remember { mutableFloatStateOf(1920f) }
     var scrubbingFraction by remember { mutableStateOf<Float?>(null) }
@@ -190,15 +193,20 @@ fun PlayerScreen(
         )
     }
 
+    val gestureMachine = remember { PlayerGestureMachine() }
+    var pendingSingleTapJob by remember { mutableStateOf<Job?>(null) }
+    var pulseHideJob by remember { mutableStateOf<Job?>(null) }
+    val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
+
     val latestSlots by rememberUpdatedState(slots)
     val latestOnRecordProgress by rememberUpdatedState(onRecordProgress)
     val latestOnPositionChanged by rememberUpdatedState(onPositionChanged)
     val latestOnNotify by rememberUpdatedState(onNotify)
-    val latestOnToggleLike by rememberUpdatedState(onToggleLike)
     val latestPreferredSpeed by rememberUpdatedState(preferredSpeed)
     val latestApiBaseUrl by rememberUpdatedState(apiBaseUrl)
     val latestPreferredQuality by rememberUpdatedState(preferredQuality)
     val latestFitMode by rememberUpdatedState(fitMode)
+    val latestIsLandscape by rememberUpdatedState(isLandscape)
 
     val controller = remember {
         PlayerController(
@@ -381,7 +389,10 @@ fun PlayerScreen(
                 containerHeightPx = size.height.toFloat().coerceAtLeast(1f)
             }
     ) {
-        // Pure-native VerticalPager for friction-free portrait episode switching (disabled in landscape)
+        // Pure-native VerticalPager for friction-free portrait episode switching (disabled in landscape).
+        // Unified gesture surface sits INSIDE the pager item so middle vertical drags pass unconsumed
+        // straight up to VerticalPager while edge brightness/volume, horizontal seek, double-tap & 2x boost
+        // work identically in both portrait and landscape.
         VerticalPager(
             state = pagerState,
             userScrollEnabled = !isLandscape && playerState.error == null,
@@ -392,6 +403,213 @@ fun PlayerScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color.Black)
+                    .pointerInput(pageIndex) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            if (latestPlayerState.error != null) return@awaitEachGesture
+
+                            val densityVal = density
+                            gestureMachine.onDown(down.position.x, down.position.y)
+                            var lockedMode = PlayerGestureMode.NONE
+                            var lastPos = down.position
+                            var startSec = 0.0
+                            var startBrightness = 0.5f
+                            var startVolFraction = 0.5f
+                            var releasedCleanly = false
+
+                            val longPressJob = scope.launch {
+                                delay(PlayerGestureMachine.LONG_PRESS_MS)
+                                if (gestureMachine.tryStartBoost()) {
+                                    lockedMode = PlayerGestureMode.BOOST
+                                    controller.pool.triggerHaptic("selection")
+                                    speedBoostActive = true
+                                    controller.setPlaybackRate(2.0f)
+                                }
+                            }
+
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!change.pressed) {
+                                        lastPos = change.position
+                                        releasedCleanly = true
+                                        break
+                                    }
+                                    if (event.changes.count { it.pressed } > 1) {
+                                        break
+                                    }
+                                    if (change.isConsumed) {
+                                        break
+                                    }
+
+                                    lastPos = change.position
+                                    val prevMode = lockedMode
+                                    val nextMode = gestureMachine.onMove(
+                                        x = change.position.x,
+                                        y = change.position.y,
+                                        containerWidthPx = containerWidthPx,
+                                        density = densityVal,
+                                        isLandscape = latestIsLandscape
+                                    )
+                                    lockedMode = nextMode
+
+                                    if (nextMode != PlayerGestureMode.NONE && nextMode != PlayerGestureMode.BOOST) {
+                                        longPressJob.cancel()
+                                    }
+
+                                    when (nextMode) {
+                                        PlayerGestureMode.NONE -> Unit
+                                        PlayerGestureMode.EPISODE_PAGER -> {
+                                            // Yield unconsumed to VerticalPager for native portrait episode flipping
+                                            gestureMachine.cancel()
+                                            break
+                                        }
+                                        PlayerGestureMode.BOOST -> {
+                                            change.consume()
+                                        }
+                                        PlayerGestureMode.SEEK -> {
+                                            change.consume()
+                                            if (prevMode != PlayerGestureMode.SEEK) {
+                                                startSec = latestPlayerState.currentTimeSeconds
+                                                isSeekingGesture = true
+                                            }
+                                            val (target, delta) = PlayerGestureMachine.computeSeekTarget(
+                                                startSeconds = startSec,
+                                                totalDxPx = gestureMachine.currentDx(),
+                                                containerWidthPx = containerWidthPx,
+                                                durationSeconds = latestPlayerState.durationSeconds
+                                            )
+                                            seekTargetSec = target
+                                            seekDeltaSec = delta
+                                        }
+                                        PlayerGestureMode.BRIGHTNESS -> {
+                                            change.consume()
+                                            if (prevMode != PlayerGestureMode.BRIGHTNESS) {
+                                                val lp = activity?.window?.attributes
+                                                startBrightness = (lp?.screenBrightness ?: -1f).let {
+                                                    if (it in 0f..1f) it else 0.5f
+                                                }
+                                            }
+                                            val nextB = PlayerGestureMachine.computeLevelFraction(
+                                                startFraction = startBrightness,
+                                                totalDyPx = gestureMachine.currentDy(),
+                                                containerHeightPx = containerHeightPx,
+                                                minFraction = 0.03f
+                                            )
+                                            activity?.let { act ->
+                                                val lp = act.window.attributes
+                                                lp.screenBrightness = nextB
+                                                act.window.attributes = lp
+                                            }
+                                            activeAdjustHud = true to nextB
+                                        }
+                                        PlayerGestureMode.VOLUME -> {
+                                            change.consume()
+                                            if (prevMode != PlayerGestureMode.VOLUME) {
+                                                val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+                                                val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 7
+                                                startVolFraction = curVol.toFloat() / maxVol.toFloat()
+                                            }
+                                            val nextV = PlayerGestureMachine.computeLevelFraction(
+                                                startFraction = startVolFraction,
+                                                totalDyPx = gestureMachine.currentDy(),
+                                                containerHeightPx = containerHeightPx,
+                                                minFraction = 0f
+                                            )
+                                            audioManager?.let { am ->
+                                                val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                                am.setStreamVolume(AudioManager.STREAM_MUSIC, (nextV * maxVol).toInt(), 0)
+                                            }
+                                            activeAdjustHud = false to nextV
+                                        }
+                                        PlayerGestureMode.EPISODE_SWIPE -> {
+                                            change.consume()
+                                            val dy = gestureMachine.currentDy()
+                                            val threshold = maxOf(56f, 64f * densityVal)
+                                            episodeSwipeHint = when {
+                                                dy <= -threshold -> true
+                                                dy >= threshold -> false
+                                                else -> null
+                                            }
+                                        }
+                                    }
+                                }
+                            } finally {
+                                longPressJob.cancel()
+                                if (releasedCleanly) {
+                                    when (gestureMachine.onUp(lastPos.x, lastPos.y, densityVal, System.currentTimeMillis())) {
+                                        PlayerGestureUpAction.BOOST_END -> {
+                                            speedBoostActive = false
+                                            controller.setPlaybackRate(latestPreferredSpeed)
+                                        }
+                                        PlayerGestureUpAction.SEEK_COMMIT -> {
+                                            if (isSeekingGesture) {
+                                                controller.pool.triggerHaptic("selection")
+                                                controller.seekTo(seekTargetSec)
+                                                isSeekingGesture = false
+                                            }
+                                        }
+                                        PlayerGestureUpAction.LEVEL_END -> {
+                                            activeAdjustHud = null
+                                        }
+                                        PlayerGestureUpAction.EPISODE_NEXT -> {
+                                            episodeSwipeHint = null
+                                            val nextIdx = pagerState.currentPage + 1
+                                            if (nextIdx < latestSlots.size) {
+                                                scope.launch { pagerState.animateScrollToPage(nextIdx) }
+                                            } else {
+                                                latestOnNotify("已是最后一集")
+                                            }
+                                        }
+                                        PlayerGestureUpAction.EPISODE_PREV -> {
+                                            episodeSwipeHint = null
+                                            val prevIdx = pagerState.currentPage - 1
+                                            if (prevIdx >= 0) {
+                                                scope.launch { pagerState.animateScrollToPage(prevIdx) }
+                                            } else {
+                                                latestOnNotify("已是第一集")
+                                            }
+                                        }
+                                        PlayerGestureUpAction.DOUBLE_TAP -> {
+                                            pendingSingleTapJob?.cancel()
+                                            pendingSingleTapJob = null
+                                            controller.pool.triggerHaptic("medium")
+                                            val nextPlaying = !latestPlayerState.isPlaying
+                                            controller.togglePlayPause()
+                                            interactionNonce++
+                                            playPausePulse = nextPlaying
+                                            pulseHideJob?.cancel()
+                                            pulseHideJob = scope.launch {
+                                                delay(750L)
+                                                playPausePulse = null
+                                            }
+                                        }
+                                        PlayerGestureUpAction.SINGLE_TAP_PENDING -> {
+                                            pendingSingleTapJob?.cancel()
+                                            pendingSingleTapJob = scope.launch {
+                                                delay(PlayerGestureMachine.DOUBLE_TAP_MS)
+                                                controlsVisible = !controlsVisible
+                                                interactionNonce++
+                                            }
+                                        }
+                                        PlayerGestureUpAction.NONE -> {
+                                            episodeSwipeHint = null
+                                        }
+                                    }
+                                } else {
+                                    val wasBoost = gestureMachine.cancel()
+                                    if (wasBoost || speedBoostActive) {
+                                        speedBoostActive = false
+                                        controller.setPlaybackRate(latestPreferredSpeed)
+                                    }
+                                    isSeekingGesture = false
+                                    activeAdjustHud = null
+                                    episodeSwipeHint = null
+                                }
+                            }
+                        }
+                    }
             ) {
                 AndroidView(
                     factory = { ctx ->
@@ -420,122 +638,6 @@ fun PlayerScreen(
                 )
             }
         }
-
-        // Unified Gesture Surface (Strictly prevents VerticalPager / Brightness Y-axis collision!)
-        val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(shownDrama.id, shownEpisode.number) {
-                    detectTapGestures(
-                        onTap = {
-                            controlsVisible = !controlsVisible
-                            interactionNonce++
-                        },
-                        onDoubleTap = {
-                            controller.pool.triggerHaptic("medium")
-                            latestOnToggleLike(shownDrama.id, shownEpisode.number)
-                            interactionNonce++
-                        },
-                        onLongPress = {
-                            controller.pool.triggerHaptic("selection")
-                            speedBoostActive = true
-                            controller.setPlaybackRate(2.0f)
-                        },
-                        onPress = {
-                            try {
-                                tryAwaitRelease()
-                            } finally {
-                                if (speedBoostActive) {
-                                    speedBoostActive = false
-                                    controller.setPlaybackRate(latestPreferredSpeed)
-                                }
-                            }
-                        }
-                    )
-                }
-                .pointerInput(Unit) {
-                    var startSec = 0.0
-                    var accumDx = 0f
-                    detectHorizontalDragGestures(
-                        onDragStart = {
-                            startSec = latestPlayerState.currentTimeSeconds
-                            accumDx = 0f
-                            isSeekingGesture = true
-                            seekTargetSec = startSec
-                            seekDeltaSec = 0.0
-                        },
-                        onHorizontalDrag = { _, dragAmount ->
-                            accumDx += dragAmount
-                            val delta = (accumDx / containerWidthPx) * 90.0
-                            val maxDur = latestPlayerState.durationSeconds.coerceAtLeast(1.0)
-                            val target = (startSec + delta).coerceIn(0.0, maxDur)
-                            seekTargetSec = target
-                            seekDeltaSec = target - startSec
-                        },
-                        onDragEnd = {
-                            if (isSeekingGesture) {
-                                controller.pool.triggerHaptic("selection")
-                                controller.seekTo(seekTargetSec)
-                                isSeekingGesture = false
-                            }
-                        },
-                        onDragCancel = { isSeekingGesture = false }
-                    )
-                }
-                .then(
-                    // Left-brightness / right-volume vertical drag ONLY enabled when in landscape mode!
-                    // In portrait mode VerticalPager owns the vertical Y-axis exclusively.
-                    if (isLandscape) {
-                        Modifier.pointerInput(isLandscape) {
-                            var adjustLeft = true
-                            var startBrightness = 0.5f
-                            var startVolFraction = 0.5f
-                            var accumDy = 0f
-                            detectVerticalDragGestures(
-                                onDragStart = { offset ->
-                                    adjustLeft = offset.x < containerWidthPx / 2f
-                                    accumDy = 0f
-                                    if (adjustLeft) {
-                                        val lp = activity?.window?.attributes
-                                        startBrightness = (lp?.screenBrightness ?: -1f).let {
-                                            if (it in 0f..1f) it else 0.5f
-                                        }
-                                        activeAdjustHud = true to startBrightness
-                                    } else {
-                                        val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
-                                        val curVol = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 7
-                                        startVolFraction = curVol.toFloat() / maxVol.toFloat()
-                                        activeAdjustHud = false to startVolFraction
-                                    }
-                                },
-                                onVerticalDrag = { _, dragAmount ->
-                                    accumDy += -dragAmount
-                                    val deltaFrac = accumDy / (containerHeightPx * 0.65f)
-                                    if (adjustLeft) {
-                                        val nextB = (startBrightness + deltaFrac).coerceIn(0.03f, 1.0f)
-                                        activity?.let { act ->
-                                            val lp = act.window.attributes
-                                            lp.screenBrightness = nextB
-                                            act.window.attributes = lp
-                                        }
-                                        activeAdjustHud = true to nextB
-                                    } else {
-                                        val nextV = (startVolFraction + deltaFrac).coerceIn(0f, 1.0f)
-                                        audioManager?.let { am ->
-                                            val maxVol = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                                            am.setStreamVolume(AudioManager.STREAM_MUSIC, (nextV * maxVol).toInt(), 0)
-                                        }
-                                        activeAdjustHud = false to nextV
-                                    }
-                                },
-                                onDragEnd = { activeAdjustHud = null },
-                                onDragCancel = { activeAdjustHud = null }
-                            )
-                        }
-                    } else Modifier
-                )
-        )
 
         // Buffering spinner
         if (playerState.isBuffering && playerState.error == null) {
@@ -566,6 +668,18 @@ fun PlayerScreen(
             AdjustmentSliderHud(
                 isBrightness = isBrightness,
                 fraction = frac,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+        episodeSwipeHint?.let { isNext ->
+            EpisodeSwipeHud(
+                isNext = isNext,
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+        playPausePulse?.let { playing ->
+            PlayPausePulseHud(
+                isPlaying = playing,
                 modifier = Modifier.align(Alignment.Center)
             )
         }
@@ -618,6 +732,15 @@ fun PlayerScreen(
                             }
                         }
                         Row {
+                            IconButton(onClick = {
+                                val nextMode = PlayerGestureMachine.nextQuickFitMode(fitMode)
+                                fitMode = nextMode
+                                controller.setFitMode(nextMode)
+                                interactionNonce++
+                                onNotify("画面比例：${nextMode.label}")
+                            }) {
+                                Icon(Icons.Rounded.AspectRatio, contentDescription = "画面比例切换", tint = Color.White)
+                            }
                             IconButton(onClick = {
                                 isLandscape = !isLandscape
                                 interactionNonce++

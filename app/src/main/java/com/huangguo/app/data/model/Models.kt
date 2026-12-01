@@ -53,9 +53,9 @@ enum class QualityPreference(val key: String, val label: String) {
 }
 
 enum class FitMode(val key: String, val label: String) {
-    AUTO("auto", "智能适配"),
-    CONTAIN("contain", "完整居中"),
-    COVER("cover", "全屏裁剪")
+    CONTAIN("contain", "完整显示"),
+    COVER("cover", "铺满屏幕"),
+    AUTO("auto", "智能适配")
 }
 
 enum class AppThemeMode(val key: String, val label: String) {
@@ -88,6 +88,18 @@ object OfficialCatalogDefaults {
     const val GITHUB_REPO = "smellyb/huangguoapp"
     const val PUBLISH_PAGE_URL = "https://huangguotv.github.io/"
     const val PUBLISH_PAGE_FALLBACK = "https://huangguo88.pages.dev/"
+    val PUBLISH_CF_PAGES_JS: List<String> = listOf(
+        "https://huangguoai.pages.dev/publish.js",
+        "https://huang-guo.pages.dev/publish.js",
+        "https://huangguo88.pages.dev/publish.js"
+    )
+    val PUBLISH_HTML_MIRRORS: List<String> = listOf(
+        "https://huangguoai.ai/",
+        "https://hgai15.com/"
+    )
+    val PUBLISH_LINK_MIRRORS: List<String> = listOf(
+        "https://gitlab.com/huangguotv/huangguotv/-/raw/main/README.md"
+    )
     const val OFFICIAL_SUPPORT_EMAIL = "huangguoaiai@gmail.com"
 
     val POPULAR_TAGS: List<String> = listOf(

@@ -18,7 +18,8 @@ import java.util.concurrent.TimeUnit
 data class PublishLinesSyncResult(
     val direct: List<ServerLine>,
     val permanent: List<ServerLine>,
-    val fromRemote: Boolean
+    val fromRemote: Boolean,
+    val sourceUrl: String? = null
 )
 
 data class LatencyResult(
@@ -38,27 +39,44 @@ class PublishLinesClient(
             .build()
     }
 
-    suspend fun syncFromPublishPage(): PublishLinesSyncResult {
-        val sources = listOf(
-            "${OfficialCatalogDefaults.PUBLISH_PAGE_URL}publish.js",
-            "${OfficialCatalogDefaults.PUBLISH_PAGE_FALLBACK}publish.js"
-        )
-        for (src in sources) {
+    suspend fun syncFromPublishPage(customPublishUrl: String? = null): PublishLinesSyncResult {
+        val candidates = buildPublishCandidates(customPublishUrl)
+        for (src in candidates) {
             try {
                 val req = Request.Builder().url(src).get().build()
                 val response = probeClient.newCall(req).awaitResponse()
-                val script = withContext(Dispatchers.IO) {
+                val body = withContext(Dispatchers.IO) {
                     response.use { res ->
                         if (res.isSuccessful) res.body?.string() else null
                     }
                 }
-                if (!script.isNullOrBlank()) {
-                    val parsed = parsePublishScript(script)
-                    if (parsed != null && (parsed.first.isNotEmpty() || parsed.second.isNotEmpty())) {
+                if (body.isNullOrBlank()) continue
+
+                val parsed = parsePublishScript(body)
+                if (parsed != null && (parsed.first.isNotEmpty() || parsed.second.isNotEmpty())) {
+                    return PublishLinesSyncResult(
+                        direct = parsed.first.ifEmpty { DEFAULT_SPEED_LINES },
+                        permanent = parsed.second.ifEmpty { DEFAULT_PERMANENT_DOMAINS },
+                        fromRemote = true,
+                        sourceUrl = src
+                    )
+                }
+
+                // If the custom URL returned HTML, check for referenced script like <script src="...publish.js">
+                val discoveredScript = extractPublishScriptUrlFromHtml(src, body)
+                if (discoveredScript != null && discoveredScript !in candidates) {
+                    val scriptReq = Request.Builder().url(discoveredScript).get().build()
+                    val scriptRes = probeClient.newCall(scriptReq).awaitResponse()
+                    val scriptBody = withContext(Dispatchers.IO) {
+                        scriptRes.use { res -> if (res.isSuccessful) res.body?.string() else null }
+                    }
+                    val fromDiscovered = scriptBody?.let { parsePublishScript(it) }
+                    if (fromDiscovered != null && (fromDiscovered.first.isNotEmpty() || fromDiscovered.second.isNotEmpty())) {
                         return PublishLinesSyncResult(
-                            direct = parsed.first.ifEmpty { DEFAULT_SPEED_LINES },
-                            permanent = parsed.second.ifEmpty { DEFAULT_PERMANENT_DOMAINS },
-                            fromRemote = true
+                            direct = fromDiscovered.first.ifEmpty { DEFAULT_SPEED_LINES },
+                            permanent = fromDiscovered.second.ifEmpty { DEFAULT_PERMANENT_DOMAINS },
+                            fromRemote = true,
+                            sourceUrl = discoveredScript
                         )
                     }
                 }
@@ -73,6 +91,38 @@ class PublishLinesClient(
             permanent = DEFAULT_PERMANENT_DOMAINS,
             fromRemote = false
         )
+    }
+
+    fun buildPublishCandidates(customPublishUrl: String?): List<String> {
+        val raw = customPublishUrl?.trim().orEmpty()
+        val isCustom = raw.isNotEmpty() &&
+            !raw.trimEnd('/').equals(OfficialCatalogDefaults.PUBLISH_PAGE_URL.trimEnd('/'), ignoreCase = true)
+        return buildList {
+            if (raw.startsWith("http://") || raw.startsWith("https://")) {
+                val pathOnly = raw.substringBefore("?").substringBefore("#")
+                if (pathOnly.endsWith(".js", ignoreCase = true)) {
+                    add(raw)
+                } else {
+                    val base = raw.trimEnd('/')
+                    add("$base/publish.js")
+                    add("$base/")
+                }
+            }
+            if (!isCustom) {
+                add("${OfficialCatalogDefaults.PUBLISH_PAGE_URL}publish.js")
+                add("${OfficialCatalogDefaults.PUBLISH_PAGE_FALLBACK}publish.js")
+            }
+        }.distinct()
+    }
+
+    internal fun extractPublishScriptUrlFromHtml(pageUrl: String, html: String): String? {
+        val match = Regex("""<script[^>]+src=["']([^"']*publish[^"']*\.js(?:\?[^"']*)?)["']""", RegexOption.IGNORE_CASE)
+            .find(html) ?: return null
+        val src = match.groupValues[1].trim()
+        if (src.isEmpty()) return null
+        return runCatching {
+            java.net.URI(pageUrl).resolve(src).toString()
+        }.getOrNull()
     }
 
     suspend fun testLineLatency(rawUrl: String): LatencyResult {

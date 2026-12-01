@@ -142,15 +142,36 @@ class Media3PoolManager(
             activePlayerView = view
         }
         view?.apply {
-            useController = false
+            if (useController) useController = false
             setKeepContentOnPlayerReset(true)
-            resizeMode = resolveResizeMode(fitMode, videoWidth, videoHeight)
-            player = ensureSlotPlayer(activeSlot)
+            setShutterBackgroundColor(android.graphics.Color.BLACK)
+            overlayFrameLayout?.background = null
+            adViewGroup.background = null
+            val targetResize = resolveResizeMode(fitMode, videoWidth, videoHeight)
+            if (resizeMode != targetResize) {
+                resizeMode = targetResize
+            }
+            val targetPlayer = ensureSlotPlayer(activeSlot)
+            if (player !== targetPlayer) {
+                player = targetPlayer
+            }
+        }
+    }
+
+    fun detachPlayerView(view: PlayerView) {
+        if (view.player != null) {
+            view.player = null
+        }
+        if (activePlayerView === view) {
+            activePlayerView = null
         }
     }
 
     fun applyFitMode(fitMode: FitMode, videoWidth: Int, videoHeight: Int) {
-        activePlayerView?.resizeMode = resolveResizeMode(fitMode, videoWidth, videoHeight)
+        val targetResize = resolveResizeMode(fitMode, videoWidth, videoHeight)
+        if (activePlayerView?.resizeMode != targetResize) {
+            activePlayerView?.resizeMode = targetResize
+        }
     }
 
     private fun resolveResizeMode(fitMode: FitMode, w: Int, h: Int): Int = when (fitMode) {

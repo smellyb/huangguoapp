@@ -17,6 +17,7 @@ import com.huangguo.app.data.model.AppThemeMode
 import com.huangguo.app.data.model.Drama
 import com.huangguo.app.data.model.DramaCategory
 import com.huangguo.app.data.model.HomeSections
+import com.huangguo.app.data.model.OfficialCatalogDefaults
 import com.huangguo.app.data.model.OfficialTagCategory
 import com.huangguo.app.data.model.QualityPreference
 import com.huangguo.app.data.model.RankingType
@@ -24,6 +25,7 @@ import com.huangguo.app.data.model.ServerLine
 import com.huangguo.app.data.model.Topic
 import com.huangguo.app.data.model.VersionCheckResult
 import com.huangguo.app.data.parser.DramaMapper
+import com.huangguo.app.player.offline.ExportedVideoResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -81,7 +83,11 @@ data class HomeBrowseState(
     val isChannelLoading: Boolean = false,
     val isChannelLoadingMore: Boolean = false,
     val tagDramas: List<Drama> = emptyList(),
+    val tagPage: Int = 1,
+    val tagTotal: Int = 0,
+    val tagHasMore: Boolean = false,
     val isTagLoading: Boolean = false,
+    val isTagLoadingMore: Boolean = false,
     val topicDramas: List<Drama> = emptyList(),
     val topicPage: Int = 1,
     val topicHasMore: Boolean = false,
@@ -190,6 +196,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private var searchJob: Job? = null
     private var lineTestJob: Job? = null
     private var lineSyncJob: Job? = null
+    private val singleLineTestJobs = ConcurrentHashMap<String, Job>()
 
     init {
         // Observe raw DataStore flow so first network load waits for persisted apiBaseUrl
@@ -269,7 +276,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private fun reloadActiveSubViews(baseUrl: String) {
         val browse = _homeBrowseState.value
         browse.selectedTopic?.let { fetchTopicPage(it, page = 1, append = false, baseUrl = baseUrl) }
-        browse.selectedTag?.let { fetchTagList(it, baseUrl = baseUrl) }
+        browse.selectedTag?.let { fetchTagList(it, page = 1, append = false, baseUrl = baseUrl) }
         if (browse.activeChannel != DramaCategory.ALL &&
             browse.activeChannel != DramaCategory.RANKINGS &&
             browse.activeChannel != DramaCategory.TOPICS
@@ -330,6 +337,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun removeDownload(id: String) = container.downloadCoordinator.removeDownload(id)
+
+    suspend fun exportDownloadForExternalPlayer(entity: DownloadEpisodeEntity): Result<ExportedVideoResult> {
+        val result = container.downloadCoordinator.exportForExternalPlayer(entity)
+        if (result.isSuccess) {
+            refreshOfflineCacheBytes()
+        }
+        return result
+    }
 
     fun loadHome(baseUrl: String = settings.value.apiBaseUrl, forceRefresh: Boolean = false) {
         homeLoadJob?.cancel()
@@ -510,24 +525,73 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectTag(tag: String?) {
-        _homeBrowseState.update { it.copy(selectedTag = tag, selectedTopic = null) }
+        _homeBrowseState.update {
+            it.copy(
+                selectedTag = tag,
+                selectedTopic = null,
+                tagPage = 1,
+                tagTotal = 0,
+                tagHasMore = false
+            )
+        }
         if (tag != null) {
-            fetchTagList(tag)
+            fetchTagList(tag, page = 1, append = false)
         } else {
             tagJob?.cancel()
         }
     }
 
-    private fun fetchTagList(tag: String, baseUrl: String = settings.value.apiBaseUrl) {
-        tagJob?.cancel()
+    fun loadMoreTag() {
+        val cur = _homeBrowseState.value
+        val tag = cur.selectedTag ?: return
+        if (cur.isTagLoading || cur.isTagLoadingMore || !cur.tagHasMore) return
+        fetchTagList(tag, page = cur.tagPage + 1, append = true)
+    }
+
+    private fun fetchTagList(
+        tag: String,
+        page: Int = 1,
+        append: Boolean = false,
+        baseUrl: String = settings.value.apiBaseUrl
+    ) {
+        if (!append) tagJob?.cancel()
         tagJob = viewModelScope.launch {
-            _homeBrowseState.update { it.copy(isTagLoading = true) }
+            _homeBrowseState.update {
+                if (append) it.copy(isTagLoadingMore = true)
+                else it.copy(isTagLoading = true, tagPage = 1)
+            }
             val res = suspendRunCatching {
-                container.catalogRepository.fetchDramasByTag(baseUrl, tag, page = 1, size = 36)
+                container.catalogRepository.fetchDramasByTag(baseUrl, tag, page = page, size = 24)
             }.getOrNull()
-            val list = res?.dramas.orEmpty()
-            if (list.isNotEmpty()) mergeDramasIntoStore(list)
-            _homeBrowseState.update { it.copy(tagDramas = list, isTagLoading = false) }
+            if (res != null) {
+                if (res.dramas.isNotEmpty()) mergeDramasIntoStore(res.dramas)
+                _homeBrowseState.update { cur ->
+                    val merged = if (append) {
+                        (cur.tagDramas + res.dramas).distinctBy { it.id }
+                    } else {
+                        res.dramas
+                    }
+                    val total = (res.totalCount ?: merged.size).coerceAtLeast(merged.size)
+                    cur.copy(
+                        tagDramas = merged,
+                        tagPage = page,
+                        tagTotal = total,
+                        tagHasMore = res.dramas.isNotEmpty() && merged.size < total,
+                        isTagLoading = false,
+                        isTagLoadingMore = false
+                    )
+                }
+            } else {
+                _homeBrowseState.update { cur ->
+                    if (append) cur.copy(isTagLoadingMore = false)
+                    else cur.copy(
+                        tagDramas = emptyList(),
+                        tagTotal = 0,
+                        tagHasMore = false,
+                        isTagLoading = false
+                    )
+                }
+            }
         }
     }
 
@@ -631,8 +695,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun testAllLines(autoSelectFastest: Boolean) {
         if (_lineSelectorState.value.isTestingAll) return
         lineTestJob?.cancel()
+        singleLineTestJobs.values.forEach { it.cancel() }
+        singleLineTestJobs.clear()
         lineTestJob = viewModelScope.launch {
-            _lineSelectorState.update { it.copy(isTestingAll = true) }
+            _lineSelectorState.update { cur ->
+                cur.copy(
+                    isTestingAll = true,
+                    directLines = cur.directLines.map { it.copy(status = "testing", errorMessage = null) },
+                    permLines = cur.permLines.map { it.copy(status = "testing", errorMessage = null) },
+                    customLines = cur.customLines.map { it.copy(status = "testing", errorMessage = null) }
+                )
+            }
             val snap = _lineSelectorState.value
             val (testedDirect, testedPerm, testedCustom) = coroutineScope {
                 val d = async { container.publishLinesClient.testAllLines(snap.directLines) }
@@ -662,12 +735,64 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun syncPublishLines() {
-        if (_lineSelectorState.value.isSyncing) return
+    fun testSingleLine(line: ServerLine) {
+        singleLineTestJobs.remove(line.id)?.cancel()
+        updateLineInState(line.id) {
+            it.copy(status = "testing", errorMessage = null)
+        }
+        val job = viewModelScope.launch {
+            val res = container.publishLinesClient.testLineLatency(line.url)
+            updateLineInState(line.id) { current ->
+                if (res.ok) {
+                    current.copy(latencyMs = res.latencyMs, status = "online", errorMessage = null)
+                } else {
+                    current.copy(latencyMs = null, status = "error", errorMessage = res.error)
+                }
+            }
+        }
+        singleLineTestJobs[line.id] = job
+        job.invokeOnCompletion { singleLineTestJobs.remove(line.id, job) }
+    }
+
+    private fun updateLineInState(lineId: String, transform: (ServerLine) -> ServerLine) {
+        _lineSelectorState.update { cur ->
+            cur.copy(
+                directLines = cur.directLines.map { if (it.id == lineId) transform(it) else it },
+                permLines = cur.permLines.map { if (it.id == lineId) transform(it) else it },
+                customLines = cur.customLines.map { if (it.id == lineId) transform(it) else it }
+            )
+        }
+    }
+
+    fun updatePublishPageUrl(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (!DramaMapper.isValidHttpUrl(trimmed)) {
+            showToast("请输入 http:// 或 https:// 开头的发布页地址")
+            return false
+        }
+        viewModelScope.launch {
+            container.settingsStore.setPublishPageUrl(trimmed)
+            syncPublishLines(customPublishUrl = trimmed)
+        }
+        return true
+    }
+
+    fun resetPublishPageUrl() {
+        val defaultUrl = OfficialCatalogDefaults.PUBLISH_PAGE_URL
+        viewModelScope.launch {
+            container.settingsStore.setPublishPageUrl(defaultUrl)
+            showToast("已恢复默认发布页地址")
+            syncPublishLines(customPublishUrl = defaultUrl)
+        }
+    }
+
+    fun syncPublishLines(customPublishUrl: String? = null) {
+        if (_lineSelectorState.value.isSyncing && customPublishUrl == null) return
         lineSyncJob?.cancel()
         lineSyncJob = viewModelScope.launch {
             _lineSelectorState.update { it.copy(isSyncing = true) }
-            val synced = container.publishLinesClient.syncFromPublishPage()
+            val publishUrl = customPublishUrl ?: settings.value.publishPageUrl
+            val synced = container.publishLinesClient.syncFromPublishPage(publishUrl)
             val (testedDirect, testedPerm) = coroutineScope {
                 val d = async { container.publishLinesClient.testAllLines(synced.direct) }
                 val p = async { container.publishLinesClient.testAllLines(synced.permanent) }
@@ -681,7 +806,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     isSyncing = false
                 )
             }
-            showToast(if (synced.fromRemote) "已同步发布页最新线路" else "使用本地备用线路")
+            showToast(
+                if (synced.fromRemote) "已从发布页同步最新线路"
+                else "发布页同步失败，使用本地备用线路"
+            )
         }
     }
 

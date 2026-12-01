@@ -187,8 +187,34 @@ class CoverAndDataTests {
     }
 
     @Test
-    fun `ranking endpoint routes map cleanly without missing enum`() {
+    fun `ranking endpoint routes map cleanly and align official tabs`() {
         assertEquals(5, RankingType.entries.size)
         assertEquals("hot", RankingType.HOT.apiKey)
+        assertEquals(listOf(RankingType.HOT, RankingType.RECOMMEND, RankingType.POTENTIAL), RankingType.OFFICIAL_TABS)
+        assertEquals("飙升榜", RankingType.POTENTIAL.label)
+        assertEquals("AI短剧", DramaCategory.DUANJU.displayName)
+        assertEquals("AI漫剧", DramaCategory.MANJU.displayName)
+        assertEquals(DramaCategory.DUANJU, DramaCategory.fromName("短剧"))
+        assertEquals(DramaCategory.MANJU, DramaCategory.fromName("漫剧"))
+        assertEquals(20, OfficialCatalogDefaults.POPULAR_TAGS.size)
+        assertEquals("现代", OfficialCatalogDefaults.POPULAR_TAGS.first())
+        assertEquals("年下", OfficialCatalogDefaults.POPULAR_TAGS.last())
+    }
+
+    @Test
+    fun `custom publish page URL generates publish js and html candidates cleanly`() {
+        val client = PublishLinesClient(OkHttpClient.Builder().proxy(Proxy.NO_PROXY).build())
+        val fromRoot = client.buildPublishCandidates("https://custom.example.com/hub/")
+        assertEquals("https://custom.example.com/hub/publish.js", fromRoot[0])
+        assertEquals("https://custom.example.com/hub/", fromRoot[1])
+
+        val fromDirectJs = client.buildPublishCandidates("https://custom.example.com/assets/publish.js?v=2")
+        assertEquals("https://custom.example.com/assets/publish.js?v=2", fromDirectJs[0])
+
+        val html = """<html><head><script src="./js/publish.js?t=123"></script></head></html>"""
+        assertEquals(
+            "https://custom.example.com/hub/js/publish.js?t=123",
+            client.extractPublishScriptUrlFromHtml("https://custom.example.com/hub/", html)
+        )
     }
 }

@@ -117,16 +117,57 @@ class CatalogRepository(
         baseUrl: String,
         channel: DramaCategory,
         page: Int = 1,
-        sortMode: String = "new", // "new" | "hot" | "recommended"
+        sortMode: String = "new", // "new" | "hot" | "random" | "recommended"
         subFilter: String? = null,
         size: Int = 24,
         forceRefresh: Boolean = false
     ): ChannelDramasResult {
         val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
+
+        // Original website's "精选推荐" tab on AI短剧 / AI漫剧 uses /{route}/random/
+        val isRandomRecommended = (subFilter == "random" || subFilter == "recommended" || sortMode == "random" || sortMode == "recommended") &&
+            (channel == DramaCategory.DUANJU || channel == DramaCategory.MANJU)
+        if (isRandomRecommended && page == 1) {
+            val htmlCards = suspendRunCatching {
+                val html = apiClient.getText(
+                    url = "$base/${channel.route}/random/",
+                    ttlMs = DETAIL_TTL_MS,
+                    forceRefresh = forceRefresh
+                )
+                HomeHtmlFallback.parseCardsFromSection(html, channel)
+            }.getOrNull().orEmpty()
+            if (htmlCards.isNotEmpty()) {
+                return ChannelDramasResult(
+                    dramas = htmlCards,
+                    total = htmlCards.size,
+                    page = 1,
+                    hasMore = false
+                )
+            }
+            val recItems = suspendRunCatching {
+                apiClient.getEnvelope(
+                    url = "$base/api/home/recommends?page=1&size=$size",
+                    dataSerializer = VideosListPayload.serializer(),
+                    ttlMs = DETAIL_TTL_MS,
+                    forceRefresh = forceRefresh
+                )?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }
+                    .filter { it.category == channel }
+                    .distinctBy { it.id }
+            }.getOrDefault(emptyList())
+            if (recItems.isNotEmpty()) {
+                return ChannelDramasResult(
+                    dramas = recItems,
+                    total = recItems.size,
+                    page = 1,
+                    hasMore = false
+                )
+            }
+        }
+
         val effectiveSort = when (subFilter) {
-            "hot", "recommended" -> "hot"
-            "latest" -> "new"
-            else -> if (sortMode == "hot" || sortMode == "recommended") "hot" else "new"
+            "hot", "recommended", "random" -> "hot"
+            "latest", "all", "manju", "duanju" -> "new"
+            else -> if (sortMode == "hot" || sortMode == "recommended" || sortMode == "random") "hot" else "new"
         }
 
         val params = buildList {

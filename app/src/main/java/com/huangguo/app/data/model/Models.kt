@@ -9,9 +9,9 @@ import kotlinx.serialization.json.JsonElement
 // ========================
 
 enum class DramaCategory(val displayName: String, val route: String, val cateId: Int?) {
-    ALL("全部", "all", null),
-    DUANJU("短剧", "ai-duanju", 24),
-    MANJU("漫剧", "ai-manju", 25),
+    ALL("首页", "all", null),
+    DUANJU("AI短剧", "ai-duanju", 24),
+    MANJU("AI漫剧", "ai-manju", 25),
     AI_FACE("AI换脸", "ai-huanlian", 26),
     AI_MOD("AI魔改", "ai-mogai", 27),
     ORIGINAL("黄果原创", "original", 101),
@@ -19,17 +19,25 @@ enum class DramaCategory(val displayName: String, val route: String, val cateId:
     RANKINGS("排行榜", "ranks", 103);
 
     companion object {
-        fun fromName(name: String?): DramaCategory =
-            entries.firstOrNull { it.displayName == name } ?: DUANJU
+        fun fromName(name: String?): DramaCategory = when (name?.trim()) {
+            "首页", "全部" -> ALL
+            "短剧", "AI短剧" -> DUANJU
+            "漫剧", "AI漫剧" -> MANJU
+            else -> entries.firstOrNull { it.displayName == name } ?: DUANJU
+        }
     }
 }
 
 enum class RankingType(val apiKey: String, val label: String) {
     HOT("hot", "热播榜"),
     RECOMMEND("recommend", "推荐榜"),
-    POTENTIAL("potential", "潜力榜"),
+    POTENTIAL("potential", "飙升榜"),
     NEW("new", "新剧榜"),
-    COMIC("comic", "漫剧榜")
+    COMIC("comic", "漫剧榜");
+
+    companion object {
+        val OFFICIAL_TABS: List<RankingType> = listOf(HOT, RECOMMEND, POTENTIAL)
+    }
 }
 
 enum class QualityPreference(val key: String, val label: String) {
@@ -83,8 +91,8 @@ object OfficialCatalogDefaults {
     const val OFFICIAL_SUPPORT_EMAIL = "huangguoaiai@gmail.com"
 
     val POPULAR_TAGS: List<String> = listOf(
-        "都市", "古风", "奇幻", "现代", "职场", "逆袭", "校园", "绿帽", "熟女", "母子",
-        "乱伦", "系统", "仙侠", "后宫", "大男主", "性转", "脑洞", "悬疑", "NTR", "武侠"
+        "现代", "都市", "乱伦", "大男主", "熟女", "绿帽", "后宫", "母子", "系统", "校园",
+        "古风", "职场", "甜宠", "逆袭", "奇幻", "脑洞", "大女主", "ntr", "穿越", "年下"
     )
 
     val HOT_SEARCH_TERMS: List<String> = listOf(

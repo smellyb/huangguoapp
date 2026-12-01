@@ -244,9 +244,14 @@ internal fun TopicDrilldownView(
 internal fun TagDrilldownView(
     tag: String,
     dramas: List<Drama>,
+    totalCount: Int,
     isLoading: Boolean,
+    isLoadingMore: Boolean,
+    hasMore: Boolean,
     onBack: () -> Unit,
+    onSwitchTag: (String) -> Unit,
     onOpenAllTags: () -> Unit,
+    onLoadMore: () -> Unit,
     onPlayDrama: (Drama) -> Unit
 ) {
     Row(
@@ -260,16 +265,38 @@ internal fun TagDrilldownView(
             IconButton(onClick = onBack) {
                 Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回")
             }
-            Text(
-                text = "标签 · $tag",
-                style = MaterialTheme.typography.titleMedium
-            )
+            Column {
+                Text(
+                    text = "标签 · $tag",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                if (totalCount > 0) {
+                    Text(
+                        text = "共 $totalCount 部相关作品",
+                        style = MaterialTheme.typography.bodySmall.tabular(),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
         OutlinedButton(
             onClick = onOpenAllTags,
             modifier = Modifier.padding(end = 8.dp)
         ) {
             Text("全部分类标签")
+        }
+    }
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        items(com.huangguo.app.data.model.OfficialCatalogDefaults.POPULAR_TAGS, key = { it }) { itemTag ->
+            FilterChip(
+                selected = itemTag.equals(tag, ignoreCase = true),
+                onClick = { if (!itemTag.equals(tag, ignoreCase = true)) onSwitchTag(itemTag) },
+                label = { Text(itemTag) }
+            )
         }
     }
     LazyColumn(
@@ -300,6 +327,18 @@ internal fun TagDrilldownView(
         } else {
             items(dramas.chunked(2)) { pair ->
                 DramaGridRow(pair, onClick = onPlayDrama)
+            }
+            if (hasMore) {
+                item {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        OutlinedButton(onClick = onLoadMore, enabled = !isLoadingMore) {
+                            Text(
+                                if (isLoadingMore) "加载中..."
+                                else "加载更多 (${dramas.size}/$totalCount)"
+                            )
+                        }
+                    }
+                }
             }
         }
     }

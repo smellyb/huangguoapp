@@ -1,5 +1,9 @@
 package com.huangguo.app.ui.screens
 
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.Context
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,12 +24,14 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.DownloadDone
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -36,9 +42,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -46,8 +58,10 @@ import com.huangguo.app.core.database.DownloadEpisodeEntity
 import com.huangguo.app.data.model.DownloadStatus
 import com.huangguo.app.data.model.Drama
 import com.huangguo.app.data.parser.DramaMapper
+import com.huangguo.app.player.offline.ExportedVideoResult
 import com.huangguo.app.ui.components.DramaCoverImage
 import com.huangguo.app.ui.theme.tabular
+import kotlinx.coroutines.launch
 import java.util.Locale
 
 private fun formatBytes(bytes: Long): String {
@@ -60,6 +74,32 @@ private fun formatBytes(bytes: Long): String {
     }
 }
 
+private fun launchExternalVideoPlayer(
+    context: Context,
+    exported: ExportedVideoResult
+): Boolean {
+    fun buildIntent(mimeType: String): Intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(exported.contentUri, mimeType)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        clipData = ClipData.newUri(context.contentResolver, exported.displayTitle, exported.contentUri)
+        putExtra(Intent.EXTRA_TITLE, exported.displayTitle)
+        putExtra("title", exported.displayTitle)
+    }
+
+    val candidates = listOf(exported.mimeType, "video/*").distinct()
+    for (mime in candidates) {
+        val viewIntent = buildIntent(mime)
+        val chooser = Intent.createChooser(viewIntent, "选择外部播放器播放")
+        try {
+            context.startActivity(chooser)
+            return true
+        } catch (_: ActivityNotFoundException) {
+            // Try fallback MIME type
+        }
+    }
+    return false
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun OfflineDownloadsSheet(
@@ -67,11 +107,17 @@ fun OfflineDownloadsSheet(
     occupiedBytes: Long,
     dramasById: Map<String, Drama>,
     onPlayOffline: (Drama, Int) -> Unit,
+    onExportForExternalPlayer: suspend (DownloadEpisodeEntity) -> Result<ExportedVideoResult>,
+    onNotify: (String) -> Unit,
     onPause: (String) -> Unit,
     onResume: (String) -> Unit,
     onDelete: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var exportingId by remember { mutableStateOf<String?>(null) }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -92,7 +138,7 @@ fun OfflineDownloadsSheet(
                 Column {
                     Text("离线下载与缓存", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        text = "共 ${downloads.size} 个任务 · 占用本地空间 ${formatBytes(occupiedBytes)}",
+                        text = "共 ${downloads.size} 个任务 · 占用本地空间 ${formatBytes(occupiedBytes)} · 支持外部播放器打开",
                         style = MaterialTheme.typography.bodySmall.tabular(),
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -121,7 +167,7 @@ fun OfflineDownloadsSheet(
                         )
                         Text("暂无离线下载剧集", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "在播放器点按「缓存」或「选集 → 缓存全集」即可下载至本地播放",
+                            text = "在播放器点按「缓存」或「选集 → 缓存全集」即可下载至本地，支持应用内或外部播放器观看",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -138,10 +184,11 @@ fun OfflineDownloadsSheet(
                     items(downloads, key = { it.id }) { item ->
                         val status = DownloadStatus.fromValue(item.status)
                         val drama = dramasById[item.dramaId] ?: DramaMapper.downloadEntityToDrama(item)
+                        val isExportingThis = exportingId == item.id
 
                         Surface(
                             onClick = {
-                                if (status == DownloadStatus.COMPLETED) {
+                                if (status == DownloadStatus.COMPLETED && exportingId == null) {
                                     onDismiss()
                                     onPlayOffline(drama, item.episodeNumber)
                                 }
@@ -176,12 +223,13 @@ fun OfflineDownloadsSheet(
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
-                                    val subText = when (status) {
-                                        DownloadStatus.COMPLETED -> "已缓存 · ${formatBytes(item.bytesDownloaded)}"
-                                        DownloadStatus.DOWNLOADING -> "下载中 · ${item.percent.toInt()}% (${formatBytes(item.bytesDownloaded)})"
-                                        DownloadStatus.QUEUED -> "排队等待鉴权..."
-                                        DownloadStatus.PAUSED -> "已暂停 · ${item.percent.toInt()}%"
-                                        DownloadStatus.FAILED -> item.errorMessage ?: "下载失败"
+                                    val subText = when {
+                                        isExportingThis -> "正在准备本地视频文件..."
+                                        status == DownloadStatus.COMPLETED -> "已缓存 · ${formatBytes(item.bytesDownloaded)}"
+                                        status == DownloadStatus.DOWNLOADING -> "下载中 · ${item.percent.toInt()}% (${formatBytes(item.bytesDownloaded)})"
+                                        status == DownloadStatus.QUEUED -> "排队等待鉴权..."
+                                        status == DownloadStatus.PAUSED -> "已暂停 · ${item.percent.toInt()}%"
+                                        else -> item.errorMessage ?: "下载失败"
                                     }
                                     Text(
                                         text = subText,
@@ -199,13 +247,53 @@ fun OfflineDownloadsSheet(
                                         )
                                     }
                                 }
-                                Row {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
                                     when (status) {
-                                        DownloadStatus.COMPLETED -> IconButton(onClick = {
-                                            onDismiss()
-                                            onPlayOffline(drama, item.episodeNumber)
-                                        }) {
-                                            Icon(Icons.Rounded.PlayArrow, contentDescription = "离线播放", tint = MaterialTheme.colorScheme.primary)
+                                        DownloadStatus.COMPLETED -> {
+                                            IconButton(
+                                                enabled = exportingId == null,
+                                                onClick = {
+                                                    onDismiss()
+                                                    onPlayOffline(drama, item.episodeNumber)
+                                                }
+                                            ) {
+                                                Icon(
+                                                    Icons.Rounded.PlayArrow,
+                                                    contentDescription = "应用内播放",
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                            }
+                                            IconButton(
+                                                enabled = exportingId == null,
+                                                onClick = {
+                                                    exportingId = item.id
+                                                    scope.launch {
+                                                        val res = onExportForExternalPlayer(item)
+                                                        exportingId = null
+                                                        res.onSuccess { exported ->
+                                                            val launched = launchExternalVideoPlayer(context, exported)
+                                                            if (!launched) {
+                                                                onNotify("未检测到支持该视频格式的外部播放器")
+                                                            }
+                                                        }.onFailure { err ->
+                                                            onNotify(err.message ?: "导出本地缓存视频失败")
+                                                        }
+                                                    }
+                                                }
+                                            ) {
+                                                if (isExportingThis) {
+                                                    CircularProgressIndicator(
+                                                        modifier = Modifier.size(18.dp),
+                                                        strokeWidth = 2.dp
+                                                    )
+                                                } else {
+                                                    Icon(
+                                                        Icons.AutoMirrored.Rounded.OpenInNew,
+                                                        contentDescription = "外部播放器播放",
+                                                        tint = MaterialTheme.colorScheme.secondary
+                                                    )
+                                                }
+                                            }
                                         }
                                         DownloadStatus.DOWNLOADING -> IconButton(onClick = { onPause(item.id) }) {
                                             Icon(Icons.Rounded.Pause, contentDescription = "暂停下载")
@@ -215,7 +303,10 @@ fun OfflineDownloadsSheet(
                                         }
                                         DownloadStatus.QUEUED -> Spacer(Modifier.size(8.dp))
                                     }
-                                    IconButton(onClick = { onDelete(item.id) }) {
+                                    IconButton(
+                                        enabled = !isExportingThis,
+                                        onClick = { onDelete(item.id) }
+                                    ) {
                                         Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除缓存")
                                     }
                                 }

@@ -388,13 +388,18 @@ fun PlayerScreen(
             modifier = Modifier.fillMaxSize()
         ) { pageIndex ->
             val isCurrentPage = pageIndex == pagerState.settledPage
-            Box(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
                 AndroidView(
                     factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            useController = false
-                            setKeepContentOnPlayerReset(true)
-                        }
+                        (android.view.LayoutInflater.from(ctx)
+                            .inflate(com.huangguo.app.R.layout.view_player_texture, null, false) as PlayerView)
+                            .apply {
+                                useController = false
+                            }
                     },
                     update = { pv ->
                         if (isCurrentPage) {
@@ -404,9 +409,12 @@ fun PlayerScreen(
                                 videoWidth = playerState.videoWidth,
                                 videoHeight = playerState.videoHeight
                             )
-                        } else if (pv.player != null) {
-                            pv.player = null
+                        } else {
+                            controller.pool.detachPlayerView(pv)
                         }
+                    },
+                    onRelease = { pv ->
+                        controller.pool.detachPlayerView(pv)
                     },
                     modifier = Modifier.fillMaxSize()
                 )

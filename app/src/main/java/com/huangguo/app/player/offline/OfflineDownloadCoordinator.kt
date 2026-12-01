@@ -291,6 +291,7 @@ class OfflineDownloadCoordinator(
 
     fun removeDownload(id: String) {
         scope.launch {
+            val existing = downloadDao.getById(id)
             runCatching {
                 DownloadService.sendRemoveDownload(
                     context,
@@ -299,13 +300,34 @@ class OfflineDownloadCoordinator(
                     false
                 )
             }
+            if (existing != null) {
+                OfflineVideoExporter.deleteExportedFile(context, existing.dramaId, existing.episodeNumber)
+            }
             downloadDao.deleteById(id)
             pumpQueue()
         }
     }
 
+    suspend fun exportForExternalPlayer(entity: DownloadEpisodeEntity): Result<ExportedVideoResult> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val fallbackUrl = if (entity.streamUrl.isBlank()) {
+                    runCatching {
+                        downloadManager.downloadIndex.getDownload(entity.id)?.request?.uri?.toString()
+                    }.getOrNull()
+                } else null
+                OfflineVideoExporter.exportEpisode(
+                    context = context,
+                    entity = entity,
+                    fallbackStreamUrl = fallbackUrl
+                )
+            }
+        }
+
     suspend fun getOfflineCacheBytes(): Long = withContext(Dispatchers.IO) {
-        runCatching { Media3Caches.getOfflineCache(context).cacheSpace }.getOrDefault(0L)
+        val cacheBytes = runCatching { Media3Caches.getOfflineCache(context).cacheSpace }.getOrDefault(0L)
+        val exportedBytes = runCatching { OfflineVideoExporter.exportedDirSize(context) }.getOrDefault(0L)
+        cacheBytes + exportedBytes
     }
 
     private suspend fun insertIfMissing(drama: Drama, episodeNumber: Int) {

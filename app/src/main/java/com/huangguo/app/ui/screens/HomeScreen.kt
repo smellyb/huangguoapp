@@ -45,14 +45,12 @@ import com.huangguo.app.ui.state.HomeBrowseState
 import com.huangguo.app.ui.state.HomeUiState
 
 private val DISCOVER_CHANNELS = listOf(
-    DramaCategory.ALL to "推荐",
-    DramaCategory.DUANJU to "短剧",
-    DramaCategory.MANJU to "漫剧",
+    DramaCategory.ALL to "首页",
     DramaCategory.ORIGINAL to "黄果原创",
-    DramaCategory.AI_FACE to "AI换脸",
-    DramaCategory.AI_MOD to "AI魔改",
-    DramaCategory.RANKINGS to "排行榜",
-    DramaCategory.TOPICS to "专题"
+    DramaCategory.DUANJU to "AI短剧",
+    DramaCategory.MANJU to "AI漫剧",
+    DramaCategory.TOPICS to "专题",
+    DramaCategory.RANKINGS to "排行榜"
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -69,6 +67,7 @@ fun HomeScreen(
     onLoadMoreChannel: () -> Unit,
     onSelectRankingTab: (RankingType) -> Unit,
     onSelectTag: (String?) -> Unit,
+    onLoadMoreTag: () -> Unit,
     onSelectTopic: (Topic?) -> Unit,
     onLoadMoreTopic: () -> Unit,
     onResetBrowse: () -> Unit,
@@ -119,9 +118,14 @@ fun HomeScreen(
             TagDrilldownView(
                 tag = tag,
                 dramas = browseState.tagDramas,
+                totalCount = browseState.tagTotal,
                 isLoading = browseState.isTagLoading,
+                isLoadingMore = browseState.isTagLoadingMore,
+                hasMore = browseState.tagHasMore,
                 onBack = { onSelectTag(null) },
+                onSwitchTag = { onSelectTag(it) },
                 onOpenAllTags = { showAllTagsSheet = true },
+                onLoadMore = onLoadMoreTag,
                 onPlayDrama = { onPlayDrama(it, null, null) }
             )
         } ?: run {
@@ -202,6 +206,56 @@ fun HomeScreen(
                                 }
                             }
 
+                            // 1. 热门标签 (aligned with website .hg-tagrow__scroll)
+                            item {
+                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    val catCount = homeState.tagCategories.size.takeIf { it > 0 } ?: 9
+                                    SectionHeader(
+                                        title = "热门标签",
+                                        actionLabel = "全部${catCount}大类",
+                                        onAction = { showAllTagsSheet = true }
+                                    )
+                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        items(OfficialCatalogDefaults.POPULAR_TAGS, key = { it }) { tag ->
+                                            FilterChip(
+                                                selected = false,
+                                                onClick = { onSelectTag(tag) },
+                                                label = { Text(tag) }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 2. 黄果原创
+                            if (homeState.sections.original.isNotEmpty()) {
+                                item {
+                                    SectionHeader(
+                                        title = "黄果原创",
+                                        actionLabel = "查看全部",
+                                        onAction = { onSelectChannel(DramaCategory.ORIGINAL, null) }
+                                    )
+                                }
+                                items(homeState.sections.original.take(6).chunked(3)) { rowItems ->
+                                    DramaGridRow(rowItems, columns = 3, onClick = { onPlayDrama(it, null, null) })
+                                }
+                            }
+
+                            // 3. 精选推荐
+                            if (homeState.sections.featured.isNotEmpty()) {
+                                item {
+                                    SectionHeader(
+                                        title = "精选推荐",
+                                        actionLabel = "更多推荐",
+                                        onAction = { onSelectChannel(DramaCategory.DUANJU, "random") }
+                                    )
+                                }
+                                items(homeState.sections.featured.take(6).chunked(3)) { rowItems ->
+                                    DramaGridRow(rowItems, columns = 3, onClick = { onPlayDrama(it, null, null) })
+                                }
+                            }
+
+                            // 4. 最近上新
                             if (homeState.sections.latest.isNotEmpty()) {
                                 item {
                                     SectionHeader(
@@ -218,57 +272,13 @@ fun HomeScreen(
                                 }
                             }
 
-                            item {
-                                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                    SectionHeader(
-                                        title = "题材与分类",
-                                        actionLabel = "全部9大类",
-                                        onAction = { showAllTagsSheet = true }
-                                    )
-                                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        items(OfficialCatalogDefaults.POPULAR_TAGS, key = { it }) { tag ->
-                                            FilterChip(
-                                                selected = false,
-                                                onClick = { onSelectTag(tag) },
-                                                label = { Text(tag) }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-
-                            if (homeState.sections.original.isNotEmpty()) {
-                                item {
-                                    SectionHeader(
-                                        title = "黄果原创",
-                                        actionLabel = "查看全部",
-                                        onAction = { onSelectChannel(DramaCategory.ORIGINAL, null) }
-                                    )
-                                }
-                                items(homeState.sections.original.take(6).chunked(3)) { rowItems ->
-                                    DramaGridRow(rowItems, columns = 3, onClick = { onPlayDrama(it, null, null) })
-                                }
-                            }
-
-                            if (homeState.sections.featured.isNotEmpty()) {
-                                item {
-                                    SectionHeader(
-                                        title = "精选推荐",
-                                        actionLabel = "更多推荐",
-                                        onAction = { onSelectChannel(DramaCategory.DUANJU, "recommended") }
-                                    )
-                                }
-                                items(homeState.sections.featured.take(6).chunked(3)) { rowItems ->
-                                    DramaGridRow(rowItems, columns = 3, onClick = { onPlayDrama(it, null, null) })
-                                }
-                            }
-
+                            // 5. 热播短剧
                             val hotList = homeState.rankingsCache[RankingType.HOT].orEmpty()
                                 .ifEmpty { homeState.sections.hot }
                             if (hotList.isNotEmpty()) {
                                 item {
                                     SectionHeader(
-                                        title = "热播短剧榜",
+                                        title = "热播短剧",
                                         actionLabel = "完整榜单",
                                         onAction = { onSelectChannel(DramaCategory.RANKINGS, null) }
                                     )
@@ -282,11 +292,12 @@ fun HomeScreen(
                                 }
                             }
 
+                            // 6. 专题推荐
                             val shownTopics = homeState.sections.topics.ifEmpty { homeState.allTopics }
                             if (shownTopics.isNotEmpty()) {
                                 item {
                                     SectionHeader(
-                                        title = "专题合集",
+                                        title = "专题推荐",
                                         actionLabel = "查看全部",
                                         onAction = { onSelectChannel(DramaCategory.TOPICS, null) }
                                     )
@@ -300,7 +311,7 @@ fun HomeScreen(
                         browseState.activeChannel == DramaCategory.RANKINGS -> {
                             item {
                                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    items(RankingType.entries, key = { it.apiKey }) { rt ->
+                                    items(RankingType.OFFICIAL_TABS, key = { it.apiKey }) { rt ->
                                         FilterChip(
                                             selected = browseState.selectedRankingTab == rt,
                                             onClick = { onSelectRankingTab(rt) },
@@ -343,7 +354,7 @@ fun HomeScreen(
                                 val subFilters = if (browseState.activeChannel == DramaCategory.ORIGINAL) {
                                     listOf("all" to "全部原创", "manju" to "原创漫剧", "duanju" to "原创短剧")
                                 } else {
-                                    listOf("latest" to "最近更新", "hot" to "当前热播", "recommended" to "精选推荐")
+                                    listOf("latest" to "最新更新", "hot" to "当前热播", "random" to "精选推荐")
                                 }
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     subFilters.forEach { (key, label) ->

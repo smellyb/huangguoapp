@@ -23,6 +23,7 @@ private val Context.huangguoDataStore: DataStore<Preferences> by preferencesData
 
 data class AppSettings(
     val apiBaseUrl: String = OfficialCatalogDefaults.DEFAULT_BASE_URL,
+    val publishPageUrl: String = OfficialCatalogDefaults.PUBLISH_PAGE_URL,
     val preferredQuality: QualityPreference = QualityPreference.AUTO,
     val preferredSpeed: Float = 1.0f,
     val themeMode: AppThemeMode = AppThemeMode.SYSTEM,
@@ -38,6 +39,7 @@ class SettingsStore(
 ) {
     private object Keys {
         val API_BASE_URL = stringPreferencesKey("api_base_url")
+        val PUBLISH_PAGE_URL = stringPreferencesKey("publish_page_url")
         val PREFERRED_QUALITY = stringPreferencesKey("preferred_quality")
         val PREFERRED_SPEED = floatPreferencesKey("preferred_speed")
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -51,6 +53,8 @@ class SettingsStore(
         AppSettings(
             apiBaseUrl = prefs[Keys.API_BASE_URL]?.ifBlank { null }
                 ?: OfficialCatalogDefaults.DEFAULT_BASE_URL,
+            publishPageUrl = prefs[Keys.PUBLISH_PAGE_URL]?.ifBlank { null }
+                ?: OfficialCatalogDefaults.PUBLISH_PAGE_URL,
             preferredQuality = QualityPreference.fromKey(prefs[Keys.PREFERRED_QUALITY]),
             preferredSpeed = prefs[Keys.PREFERRED_SPEED] ?: 1.0f,
             themeMode = AppThemeMode.fromKey(prefs[Keys.THEME_MODE]),
@@ -64,6 +68,17 @@ class SettingsStore(
     suspend fun setApiBaseUrl(url: String) {
         val clean = url.trim().trimEnd('/').ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
         context.huangguoDataStore.edit { it[Keys.API_BASE_URL] = clean }
+    }
+
+    suspend fun setPublishPageUrl(url: String) {
+        val trimmed = url.trim()
+        val normalized = when {
+            trimmed.isEmpty() -> OfficialCatalogDefaults.PUBLISH_PAGE_URL
+            trimmed.endsWith(".js", ignoreCase = true) -> trimmed
+            trimmed.endsWith("/") -> trimmed
+            else -> "$trimmed/"
+        }
+        context.huangguoDataStore.edit { it[Keys.PUBLISH_PAGE_URL] = normalized }
     }
 
     suspend fun setPreferredQuality(quality: QualityPreference) {

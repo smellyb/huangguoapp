@@ -19,6 +19,8 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Wifi
@@ -34,6 +36,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -46,6 +49,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.huangguo.app.data.model.OfficialCatalogDefaults
+import com.huangguo.app.data.model.ServerLine
 import com.huangguo.app.ui.state.LineSelectorUiState
 import com.huangguo.app.ui.theme.tabular
 
@@ -53,9 +58,13 @@ import com.huangguo.app.ui.theme.tabular
 @Composable
 fun LineSelectorSheet(
     currentApiBaseUrl: String,
+    publishPageUrl: String,
     lineState: LineSelectorUiState,
     onSyncPublishLines: () -> Unit,
+    onUpdatePublishPageUrl: (String) -> Boolean,
+    onResetPublishPageUrl: () -> Unit,
     onTestAndSelectFastest: () -> Unit,
+    onTestSingleLine: (ServerLine) -> Unit,
     onAddCustomLine: (name: String, rawUrl: String) -> Boolean,
     onRemoveCustomLine: (lineId: String) -> Unit,
     onSelectLine: (url: String, label: String) -> Unit,
@@ -65,6 +74,8 @@ fun LineSelectorSheet(
     var selectedTab by remember { mutableStateOf("direct") }
     var customName by remember { mutableStateOf("") }
     var customUrl by remember { mutableStateOf("") }
+    var editingPublishUrl by remember { mutableStateOf(false) }
+    var publishUrlDraft by remember(publishPageUrl) { mutableStateOf(publishPageUrl) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -102,7 +113,99 @@ fun LineSelectorSheet(
                 }
             }
 
-            // Action row: Sync publish page + Test latencies
+            // Editable Publish Page URL Card
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Link,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "当前发布页地址",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Text(
+                                    text = publishPageUrl,
+                                    style = MaterialTheme.typography.bodySmall.tabular(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        TextButton(onClick = { editingPublishUrl = !editingPublishUrl }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Edit,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.size(4.dp))
+                            Text(if (editingPublishUrl) "收起" else "修改")
+                        }
+                    }
+
+                    if (editingPublishUrl) {
+                        OutlinedTextField(
+                            value = publishUrlDraft,
+                            onValueChange = { publishUrlDraft = it },
+                            label = { Text("发布页或 publish.js 地址") },
+                            placeholder = { Text(OfficialCatalogDefaults.PUBLISH_PAGE_URL) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    if (onUpdatePublishPageUrl(publishUrlDraft)) {
+                                        editingPublishUrl = false
+                                    }
+                                },
+                                enabled = !lineState.isSyncing,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("保存并同步")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    publishUrlDraft = OfficialCatalogDefaults.PUBLISH_PAGE_URL
+                                    onResetPublishPageUrl()
+                                    editingPublishUrl = false
+                                },
+                                enabled = !lineState.isSyncing
+                            ) {
+                                Text("恢复默认")
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Action row: Sync publish page + Test all latencies
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -128,7 +231,7 @@ fun LineSelectorSheet(
                 ) {
                     Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.size(6.dp))
-                    Text(if (lineState.isTestingAll) "测速中..." else "测速并选最优")
+                    Text(if (lineState.isTestingAll) "测速中..." else "全部测速选最优")
                 }
             }
 
@@ -195,6 +298,7 @@ fun LineSelectorSheet(
 
                 items(shownLines, key = { it.id }) { line ->
                     val isSelected = line.url.trimEnd('/').equals(currentApiBaseUrl.trimEnd('/'), ignoreCase = true)
+                    val isTestingThis = line.status == "testing"
                     Surface(
                         onClick = {
                             onSelectLine(line.url, line.name)
@@ -209,7 +313,7 @@ fun LineSelectorSheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
@@ -244,33 +348,68 @@ fun LineSelectorSheet(
 
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 val latencyText = when {
+                                    isTestingThis -> "测速中"
                                     line.status == "online" && line.latencyMs != null -> "${line.latencyMs}ms"
                                     line.status == "error" -> line.errorMessage ?: "超时"
-                                    else -> "待测速"
+                                    else -> "点此测速"
                                 }
                                 val latencyColor = when {
+                                    isTestingThis -> MaterialTheme.colorScheme.primary
                                     line.status == "online" && (line.latencyMs ?: 999) < 250 -> Color(0xFF10B981)
                                     line.status == "online" -> MaterialTheme.colorScheme.primary
                                     line.status == "error" -> MaterialTheme.colorScheme.error
                                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                                 }
-                                Surface(shape = CircleShape, color = latencyColor.copy(alpha = 0.14f)) {
-                                    Text(
-                                        text = latencyText,
-                                        style = MaterialTheme.typography.labelSmall.tabular(),
-                                        color = latencyColor,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                Surface(
+                                    onClick = { if (!isTestingThis) onTestSingleLine(line) },
+                                    shape = CircleShape,
+                                    color = latencyColor.copy(alpha = 0.14f)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        if (isTestingThis) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(12.dp),
+                                                strokeWidth = 1.8.dp,
+                                                color = latencyColor
+                                            )
+                                        }
+                                        Text(
+                                            text = latencyText,
+                                            style = MaterialTheme.typography.labelSmall.tabular(),
+                                            color = latencyColor,
+                                            maxLines = 1
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onTestSingleLine(line) },
+                                    enabled = !isTestingThis,
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Speed,
+                                        contentDescription = "单独测速",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
                                     )
                                 }
                                 if (selectedTab == "custom") {
-                                    IconButton(onClick = { onRemoveCustomLine(line.id) }) {
+                                    IconButton(
+                                        onClick = { onRemoveCustomLine(line.id) },
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
                                         Icon(
                                             Icons.Rounded.DeleteOutline,
                                             contentDescription = "删除线路",
-                                            tint = MaterialTheme.colorScheme.error
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp)
                                         )
                                     }
                                 }

@@ -55,7 +55,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
@@ -63,6 +62,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -83,6 +83,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.ui.PlayerView
 import com.huangguo.app.data.model.Drama
 import com.huangguo.app.data.model.Episode
@@ -179,32 +180,68 @@ fun PlayerScreen(
     var activeAdjustHud by remember { mutableStateOf<Pair<Boolean, Float>?>(null) } // isBrightness to fraction
     var containerWidthPx by remember { mutableFloatStateOf(1080f) }
     var containerHeightPx by remember { mutableFloatStateOf(1920f) }
+    var scrubbingFraction by remember { mutableStateOf<Float?>(null) }
+    var lastStartedKey by remember { mutableStateOf<String?>(null) }
+    var appliedInitialJump by remember(activeDramaId, initialEpisodeNumber) {
+        mutableStateOf(
+            slots.getOrNull(initialPageIndex)?.let {
+                it.drama.id == activeDramaId && it.episode.number == initialEpisodeNumber
+            } == true
+        )
+    }
 
-    lateinit var controller: PlayerController
-    controller = remember {
+    val latestSlots by rememberUpdatedState(slots)
+    val latestOnRecordProgress by rememberUpdatedState(onRecordProgress)
+    val latestOnPositionChanged by rememberUpdatedState(onPositionChanged)
+    val latestOnNotify by rememberUpdatedState(onNotify)
+    val latestOnToggleLike by rememberUpdatedState(onToggleLike)
+    val latestPreferredSpeed by rememberUpdatedState(preferredSpeed)
+    val latestApiBaseUrl by rememberUpdatedState(apiBaseUrl)
+    val latestPreferredQuality by rememberUpdatedState(preferredQuality)
+    val latestFitMode by rememberUpdatedState(fitMode)
+
+    val controller = remember {
         PlayerController(
             context = context,
             okHttpClient = okHttpClient,
             playbackRepository = playbackRepository,
             scope = scope,
-            onRecordProgress = onRecordProgress,
+            onRecordProgress = { drama, ep, sec, dur ->
+                latestOnRecordProgress(drama, ep, sec, dur)
+            },
             onAutoAdvanceEpisode = {
                 scope.launch {
                     val nextPage = pagerState.currentPage + 1
-                    if (nextPage < slots.size) {
+                    if (nextPage < latestSlots.size) {
                         pagerState.animateScrollToPage(nextPage)
                     } else {
-                        onNotify("已全部播放完毕")
+                        latestOnNotify("已全部播放完毕")
                     }
                 }
             }
         )
     }
 
-    val playerState by controller.uiState.collectAsState()
+    val playerState by controller.uiState.collectAsStateWithLifecycle()
+    val latestPlayerState by rememberUpdatedState(playerState)
 
     LaunchedEffect(Unit) {
-        controller.notices.collect { onNotify(it) }
+        controller.notices.collect { latestOnNotify(it) }
+    }
+
+    // If drama detail loaded after opening at episode > 1, jump cleanly to the intended episode
+    LaunchedEffect(slots, activeDramaId, initialEpisodeNumber) {
+        if (!appliedInitialJump) {
+            val targetIdx = slots.indexOfFirst {
+                it.drama.id == activeDramaId && it.episode.number == initialEpisodeNumber
+            }
+            if (targetIdx >= 0) {
+                appliedInitialJump = true
+                if (pagerState.currentPage != targetIdx) {
+                    pagerState.scrollToPage(targetIdx)
+                }
+            }
+        }
     }
 
     // Immersive landscape orientation & system bars management
@@ -251,35 +288,48 @@ fun PlayerScreen(
         }
     }
 
-    // Sync settled VerticalPager page to PlayerController
-    LaunchedEffect(pagerState, slots) {
+    // Sync settled VerticalPager page to PlayerController without restarting on detail refresh
+    LaunchedEffect(pagerState) {
         snapshotFlow { pagerState.settledPage }
             .distinctUntilChanged()
             .collect { pageIdx ->
-                val item = slots.getOrNull(pageIdx) ?: return@collect
-                val nextSlot = slots.getOrNull(pageIdx + 1)
-                val resumeSec = if (item.drama.id == activeDramaId && item.episode.number == initialEpisodeNumber && pageIdx == initialPageIndex) {
-                    initialTimeSeconds
-                } else 0.0
-                onPositionChanged(item.drama.id, item.episode.number)
+                val curSlots = latestSlots
+                val item = curSlots.getOrNull(pageIdx) ?: return@collect
+                val epKey = "${item.drama.id}:${item.episode.number}"
+                val nextSlot = curSlots.getOrNull(pageIdx + 1)
+                if (epKey == lastStartedKey) {
+                    controller.updateSessionConfig(
+                        baseUrl = latestApiBaseUrl,
+                        quality = latestPreferredQuality,
+                        nextPair = nextSlot?.let { it.drama to it.episode.number }
+                    )
+                    return@collect
+                }
+                val isInitialResumeTarget =
+                    item.drama.id == activeDramaId && item.episode.number == initialEpisodeNumber && lastStartedKey == null
+                val resumeSec = if (isInitialResumeTarget) initialTimeSeconds else 0.0
+                lastStartedKey = epKey
+                scrubbingFraction = null
+                latestOnPositionChanged(item.drama.id, item.episode.number)
                 controller.startEpisode(
-                    baseUrl = apiBaseUrl,
+                    baseUrl = latestApiBaseUrl,
                     drama = item.drama,
                     episodeNumber = item.episode.number,
                     initialTimeSeconds = resumeSec,
-                    quality = preferredQuality,
-                    speed = preferredSpeed,
-                    fitMode = fitMode,
+                    quality = latestPreferredQuality,
+                    speed = latestPreferredSpeed,
+                    fitMode = latestFitMode,
                     nextPair = nextSlot?.let { it.drama to it.episode.number }
                 )
             }
     }
 
-    // Refresh ticket if API line or preferred quality changes mid-playback
-    LaunchedEffect(apiBaseUrl, preferredQuality) {
-        val activeSlot = slots.getOrNull(pagerState.settledPage)
-        val nextSlot = slots.getOrNull(pagerState.settledPage + 1)
-        if (activeSlot != null) {
+    // Refresh ticket if API line, preferred quality, or next episode slot changes mid-playback
+    LaunchedEffect(apiBaseUrl, preferredQuality, slots) {
+        val pageIdx = pagerState.settledPage
+        val activeSlot = slots.getOrNull(pageIdx)
+        val nextSlot = slots.getOrNull(pageIdx + 1)
+        if (activeSlot != null && lastStartedKey == "${activeSlot.drama.id}:${activeSlot.episode.number}") {
             controller.updateSessionConfig(
                 baseUrl = apiBaseUrl,
                 quality = preferredQuality,
@@ -376,7 +426,7 @@ fun PlayerScreen(
                         },
                         onDoubleTap = {
                             controller.pool.triggerHaptic("medium")
-                            onToggleLike(shownDrama.id, shownEpisode.number)
+                            latestOnToggleLike(shownDrama.id, shownEpisode.number)
                             interactionNonce++
                         },
                         onLongPress = {
@@ -385,20 +435,23 @@ fun PlayerScreen(
                             controller.setPlaybackRate(2.0f)
                         },
                         onPress = {
-                            tryAwaitRelease()
-                            if (speedBoostActive) {
-                                speedBoostActive = false
-                                controller.setPlaybackRate(preferredSpeed)
+                            try {
+                                tryAwaitRelease()
+                            } finally {
+                                if (speedBoostActive) {
+                                    speedBoostActive = false
+                                    controller.setPlaybackRate(latestPreferredSpeed)
+                                }
                             }
                         }
                     )
                 }
-                .pointerInput(playerState.durationSeconds) {
+                .pointerInput(Unit) {
                     var startSec = 0.0
                     var accumDx = 0f
                     detectHorizontalDragGestures(
                         onDragStart = {
-                            startSec = playerState.currentTimeSeconds
+                            startSec = latestPlayerState.currentTimeSeconds
                             accumDx = 0f
                             isSeekingGesture = true
                             seekTargetSec = startSec
@@ -407,7 +460,8 @@ fun PlayerScreen(
                         onHorizontalDrag = { _, dragAmount ->
                             accumDx += dragAmount
                             val delta = (accumDx / containerWidthPx) * 90.0
-                            val target = (startSec + delta).coerceIn(0.0, playerState.durationSeconds.coerceAtLeast(1.0))
+                            val maxDur = latestPlayerState.durationSeconds.coerceAtLeast(1.0)
+                            val target = (startSec + delta).coerceIn(0.0, maxDur)
                             seekTargetSec = target
                             seekDeltaSec = target - startSec
                         },
@@ -639,18 +693,28 @@ fun PlayerScreen(
                                 tint = Color.White
                             )
                         }
+                        val displayedFraction = scrubbingFraction ?: if (playerState.durationSeconds > 0) {
+                            (playerState.currentTimeSeconds / playerState.durationSeconds).toFloat().coerceIn(0f, 1f)
+                        } else 0f
+                        val displayedSeconds = scrubbingFraction?.let { it * playerState.durationSeconds }
+                            ?: playerState.currentTimeSeconds
                         Text(
-                            text = formatPlayerTime(playerState.currentTimeSeconds),
+                            text = formatPlayerTime(displayedSeconds),
                             style = MaterialTheme.typography.labelSmall.tabular(),
                             color = Color.White
                         )
                         Slider(
-                            value = if (playerState.durationSeconds > 0) {
-                                (playerState.currentTimeSeconds / playerState.durationSeconds).toFloat().coerceIn(0f, 1f)
-                            } else 0f,
+                            value = displayedFraction,
                             onValueChange = { frac ->
                                 interactionNonce++
-                                controller.seekTo(frac * playerState.durationSeconds)
+                                scrubbingFraction = frac.coerceIn(0f, 1f)
+                            },
+                            onValueChangeFinished = {
+                                val targetFrac = scrubbingFraction
+                                scrubbingFraction = null
+                                if (targetFrac != null) {
+                                    controller.seekTo(targetFrac * playerState.durationSeconds)
+                                }
                             },
                             colors = SliderDefaults.colors(
                                 thumbColor = Color(0xFFF59E0B),

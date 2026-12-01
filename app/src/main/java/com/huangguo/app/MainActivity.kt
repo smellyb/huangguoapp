@@ -6,42 +6,33 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Explore
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
-import com.huangguo.app.data.repository.LibraryRepository
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.huangguo.app.player.ui.PlayerScreen
 import com.huangguo.app.ui.components.LineSelectorSheet
 import com.huangguo.app.ui.screens.FollowingScreen
@@ -62,8 +53,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         setContent {
-            val settings by viewModel.settings.collectAsState()
-            val theaterSession by viewModel.theaterSession.collectAsState()
+            val settings by viewModel.settings.collectAsStateWithLifecycle()
+            val theaterSession by viewModel.theaterSession.collectAsStateWithLifecycle()
 
             HuangguoTheme(
                 themeMode = settings.themeMode,
@@ -84,23 +75,27 @@ private fun HuangguoAppShell(
     viewModel: AppViewModel,
     onExitApp: () -> Unit
 ) {
-    val settings by viewModel.settings.collectAsState()
-    val homeState by viewModel.homeState.collectAsState()
-    val dramasById by viewModel.dramasById.collectAsState()
-    val followedEntities by viewModel.followedEntities.collectAsState()
-    val watchHistory by viewModel.watchHistory.collectAsState()
-    val searchHistory by viewModel.searchHistory.collectAsState()
-    val hotKeywords by viewModel.hotSearchWords.collectAsState()
-    val downloads by viewModel.downloadEntities.collectAsState()
-    val likedKeys by viewModel.likedEpisodeKeys.collectAsState()
-    val currentLineLabel by viewModel.currentLineLabel.collectAsState()
-    val versionChecking by viewModel.versionChecking.collectAsState()
-    val versionResult by viewModel.versionResult.collectAsState()
-    val theaterSession by viewModel.theaterSession.collectAsState()
-    val lineModalOpen by viewModel.lineModalOpen.collectAsState()
-    val downloadsSheetOpen by viewModel.downloadsSheetOpen.collectAsState()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val homeState by viewModel.homeState.collectAsStateWithLifecycle()
+    val homeBrowseState by viewModel.homeBrowseState.collectAsStateWithLifecycle()
+    val searchState by viewModel.searchState.collectAsStateWithLifecycle()
+    val lineSelectorState by viewModel.lineSelectorState.collectAsStateWithLifecycle()
+    val dramasById by viewModel.dramasById.collectAsStateWithLifecycle()
+    val followedEntities by viewModel.followedEntities.collectAsStateWithLifecycle()
+    val watchHistory by viewModel.watchHistory.collectAsStateWithLifecycle()
+    val searchHistory by viewModel.searchHistory.collectAsStateWithLifecycle()
+    val hotKeywords by viewModel.hotSearchWords.collectAsStateWithLifecycle()
+    val downloads by viewModel.downloadEntities.collectAsStateWithLifecycle()
+    val offlineCacheBytes by viewModel.offlineCacheBytes.collectAsStateWithLifecycle()
+    val likedKeys by viewModel.likedEpisodeKeys.collectAsStateWithLifecycle()
+    val currentLineLabel by viewModel.currentLineLabel.collectAsStateWithLifecycle()
+    val versionChecking by viewModel.versionChecking.collectAsStateWithLifecycle()
+    val versionResult by viewModel.versionResult.collectAsStateWithLifecycle()
+    val theaterSession by viewModel.theaterSession.collectAsStateWithLifecycle()
+    val lineModalOpen by viewModel.lineModalOpen.collectAsStateWithLifecycle()
+    val downloadsSheetOpen by viewModel.downloadsSheetOpen.collectAsStateWithLifecycle()
 
-    var activeTab by remember { mutableStateOf(MainTab.HOME) }
+    var activeTab by rememberSaveable { mutableStateOf(MainTab.HOME) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -152,20 +147,24 @@ private fun HuangguoAppShell(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(if (theaterSession == null) innerPadding else androidx.compose.foundation.layout.PaddingValues())
+                .padding(if (theaterSession == null) innerPadding else PaddingValues())
         ) {
             when (activeTab) {
                 MainTab.HOME -> HomeScreen(
                     homeState = homeState,
-                    apiBaseUrl = settings.apiBaseUrl,
+                    browseState = homeBrowseState,
                     currentLineLabel = currentLineLabel,
                     latestHistory = watchHistory.firstOrNull(),
                     dramasById = dramasById,
-                    catalogRepository = viewModel.container.catalogRepository,
-                    libraryRepository = viewModel.container.libraryRepository,
                     onRefresh = { viewModel.loadHome(forceRefresh = true) },
-                    onLoadRanking = { viewModel.loadRanking(it) },
-                    onMergeDramas = { viewModel.mergeDramasIntoStore(it) },
+                    onSelectChannel = { ch, sub -> viewModel.selectHomeChannel(ch, sub) },
+                    onSelectSubFilter = { viewModel.setChannelSubFilter(it) },
+                    onLoadMoreChannel = { viewModel.loadMoreChannel() },
+                    onSelectRankingTab = { viewModel.selectRankingTab(it) },
+                    onSelectTag = { viewModel.selectTag(it) },
+                    onSelectTopic = { viewModel.selectTopic(it) },
+                    onLoadMoreTopic = { viewModel.loadMoreTopic() },
+                    onResetBrowse = { viewModel.resetHomeBrowse() },
                     onPlayDrama = { drama, ep, sec -> viewModel.openTheater(drama, ep, sec) },
                     onOpenSearch = { activeTab = MainTab.SEARCH },
                     onOpenLineSelector = { viewModel.openLineModal() }
@@ -175,7 +174,6 @@ private fun HuangguoAppShell(
                     followedEntities = followedEntities,
                     watchHistory = watchHistory,
                     dramasById = dramasById,
-                    libraryRepository = viewModel.container.libraryRepository,
                     onEnsureDetail = { viewModel.ensureDramaDetail(it) },
                     onPlayDrama = { drama, ep, sec -> viewModel.openTheater(drama, ep, sec) },
                     onToggleFollow = { viewModel.toggleFollowById(it) },
@@ -183,15 +181,14 @@ private fun HuangguoAppShell(
                 )
 
                 MainTab.SEARCH -> SearchScreen(
-                    apiBaseUrl = settings.apiBaseUrl,
+                    searchState = searchState,
                     dramasById = dramasById,
                     searchHistory = searchHistory,
                     hotKeywords = hotKeywords,
-                    catalogRepository = viewModel.container.catalogRepository,
+                    onQueryChange = { viewModel.updateSearchQuery(it) },
                     onAddSearchTerm = { viewModel.addSearchTerm(it) },
                     onRemoveSearchTerm = { viewModel.removeSearchTerm(it) },
                     onClearSearchHistory = { viewModel.clearSearchHistory() },
-                    onMergeDramas = { viewModel.mergeDramasIntoStore(it) },
                     onPlayDrama = { drama -> viewModel.openTheater(drama) }
                 )
 
@@ -203,7 +200,6 @@ private fun HuangguoAppShell(
                     dramasById = dramasById,
                     versionChecking = versionChecking,
                     versionResult = versionResult,
-                    libraryRepository = viewModel.container.libraryRepository,
                     onEnsureDetail = { viewModel.ensureDramaDetail(it) },
                     onPlayDrama = { drama, ep, sec -> viewModel.openTheater(drama, ep, sec) },
                     onRemoveHistory = { viewModel.removeHistoryItem(it) },
@@ -235,8 +231,8 @@ private fun HuangguoAppShell(
                     followedIds = followedIds,
                     likedEpisodeKeys = likedKeys,
                     downloadedEpisodesMap = downloadStatusMap,
-                    okHttpClient = viewModel.container.okHttpClient,
-                    playbackRepository = viewModel.container.playbackRepository,
+                    okHttpClient = viewModel.playerOkHttpClient,
+                    playbackRepository = viewModel.playbackRepository,
                     onPositionChanged = { dramaId, epNum ->
                         viewModel.updateActiveTheaterPosition(dramaId, epNum)
                     },
@@ -259,11 +255,13 @@ private fun HuangguoAppShell(
 
     if (lineModalOpen) {
         LineSelectorSheet(
-            settings = settings,
-            publishLinesClient = viewModel.container.publishLinesClient,
-            settingsStore = viewModel.container.settingsStore,
+            currentApiBaseUrl = settings.apiBaseUrl,
+            lineState = lineSelectorState,
+            onSyncPublishLines = { viewModel.syncPublishLines() },
+            onTestAndSelectFastest = { viewModel.testAllLines(autoSelectFastest = true) },
+            onAddCustomLine = { name, url -> viewModel.addCustomLine(name, url) },
+            onRemoveCustomLine = { viewModel.removeCustomLine(it) },
             onSelectLine = { url, name -> viewModel.selectLine(url, name) },
-            onNotify = { viewModel.showToast(it) },
             onDismiss = { viewModel.closeLineModal() }
         )
     }
@@ -271,7 +269,7 @@ private fun HuangguoAppShell(
     if (downloadsSheetOpen) {
         OfflineDownloadsSheet(
             downloads = downloads,
-            occupiedBytes = remember(downloads) { viewModel.getOfflineCacheBytes() },
+            occupiedBytes = offlineCacheBytes,
             dramasById = dramasById,
             onPlayOffline = { drama, epNum -> viewModel.openTheater(drama, epNum, 0.0) },
             onPause = { viewModel.pauseDownload(it) },

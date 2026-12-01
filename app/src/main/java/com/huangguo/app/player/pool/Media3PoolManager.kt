@@ -67,6 +67,8 @@ class Media3PoolManager(
     private var preparedNextKey: String? = null
     private var preparedNextUrl: String? = null
     private var isNextPrepared = false
+    @Volatile
+    private var activeCacheWriter: CacheWriter? = null
 
     private var currentSpeed = 1.0f
     private var currentVolume = 1.0f
@@ -186,14 +188,27 @@ class Media3PoolManager(
             pausedByAudioFocus = false
             standbyP.volume = currentVolume
             standbyP.playbackParameters = PlaybackParameters(currentSpeed)
-            standbyP.playWhenReady = shouldPlayNow && focusOk
-            if (shouldPlayNow && focusOk) startProgressTimer()
+            val willPlay = shouldPlayNow && focusOk
+            standbyP.playWhenReady = willPlay
+            if (willPlay) startProgressTimer()
 
             standbyP.videoSize.takeIf { it.width > 0 }?.let {
                 listener?.onVideoSize(sessionId, it.width, it.height)
             }
+            if (standbyP.duration > 0) {
+                listener?.onTimeUpdate(
+                    sessionId,
+                    standbyP.currentPosition / 1000.0,
+                    standbyP.duration / 1000.0,
+                    standbyP.bufferedPosition / 1000.0
+                )
+            }
             listener?.onPlaybackPhase(sessionId, mapPhase(standbyP.playbackState))
             listener?.onFirstFrame(sessionId)
+            listener?.onIsPlaying(sessionId, willPlay, willPlay)
+            if (shouldPlayNow && !focusOk) {
+                listener?.onLifecycleNotice("无法获取音频焦点，已暂停播放")
+            }
 
             preparedNextKey = null
             preparedNextUrl = null
@@ -227,8 +242,13 @@ class Media3PoolManager(
         activeP.volume = currentVolume
         activeP.playbackParameters = PlaybackParameters(currentSpeed)
         activeP.prepare()
-        activeP.playWhenReady = shouldPlayNow && focusOk
+        val willPlay = shouldPlayNow && focusOk
+        activeP.playWhenReady = willPlay
         activePlayerView?.player = activeP
+        if (shouldPlayNow && !focusOk) {
+            listener?.onIsPlaying(sessionId, false, false)
+            listener?.onLifecycleNotice("无法获取音频焦点，已暂停播放")
+        }
     }
 
     fun prepareNextStandby(
@@ -262,18 +282,37 @@ class Media3PoolManager(
         standbyP.playWhenReady = false
         standbyP.prepare()
 
-        // Also warm initial 800KB into temp cache
-        prefetchExecutor.execute {
+        // Also warm initial 800KB into writable temp cache for progressive streams
+        // (HLS segments are already pre-buffered into temp cache by standbyP.prepare()).
+        activeCacheWriter?.cancel()
+        activeCacheWriter = null
+        if (!Media3Caches.isHlsStream(streamUrl) && !prefetchExecutor.isShutdown) {
             runCatching {
-                val dsFactory = Media3Caches.buildPlaybackDataSourceFactory(appContext, okHttpClient, headers, bypassCache = false)
-                val dataSource = dsFactory.createDataSource()
-                val spec = DataSpec.Builder()
-                    .setUri(Uri.parse(streamUrl))
-                    .setKey(cacheKey)
-                    .setPosition(0)
-                    .setLength(800L * 1024L)
-                    .build()
-                CacheWriter(dataSource as CacheDataSource, spec, null, null).cache()
+                prefetchExecutor.execute {
+                    runCatching {
+                        val dsFactory = Media3Caches.buildTempCacheDataSourceFactory(
+                            appContext,
+                            okHttpClient,
+                            headers
+                        )
+                        val dataSource = dsFactory.createDataSource()
+                        val spec = DataSpec.Builder()
+                            .setUri(Uri.parse(streamUrl))
+                            .setKey(cacheKey)
+                            .setPosition(0)
+                            .setLength(800L * 1024L)
+                            .build()
+                        val writer = CacheWriter(dataSource, spec, null, null)
+                        activeCacheWriter = writer
+                        try {
+                            writer.cache()
+                        } finally {
+                            if (activeCacheWriter === writer) {
+                                activeCacheWriter = null
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -345,6 +384,8 @@ class Media3PoolManager(
     }
 
     fun stopAll() {
+        activeCacheWriter?.cancel()
+        activeCacheWriter = null
         stopProgressTimer()
         abandonAudioFocus()
         activePlayerView?.player = null
@@ -361,6 +402,7 @@ class Media3PoolManager(
 
     fun releaseAll() {
         stopAll()
+        prefetchExecutor.shutdownNow()
         players.forEachIndexed { idx, p ->
             p?.release()
             players[idx] = null

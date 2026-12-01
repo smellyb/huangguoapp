@@ -54,7 +54,7 @@ object CoverCipher {
 
     fun decryptIfNeeded(rawBytes: ByteArray): ByteArray {
         if (rawBytes.isEmpty()) return rawBytes
-        if (rawBytes[0] == '<'.code.toByte()) {
+        if (looksLikeHtmlPayload(rawBytes)) {
             throw IllegalStateException("Invalid image binary received (HTML payload)")
         }
         if (sniffPlainImageMime(rawBytes).isNotEmpty()) {
@@ -72,6 +72,27 @@ object CoverCipher {
             val padded = rawBytes.copyOf(alignedLen)
             cipher.doFinal(padded).copyOf(rawBytes.size)
         }
+    }
+
+    private fun looksLikeHtmlPayload(bytes: ByteArray): Boolean {
+        var idx = 0
+        // Skip optional UTF-8 BOM
+        if (bytes.size >= 3 &&
+            bytes[0] == 0xEF.toByte() &&
+            bytes[1] == 0xBB.toByte() &&
+            bytes[2] == 0xBF.toByte()
+        ) {
+            idx = 3
+        }
+        val limit = minOf(bytes.size, idx + 32)
+        while (idx < limit) {
+            val b = bytes[idx].toInt() and 0xFF
+            if (b != ' '.code && b != '\t'.code && b != '\r'.code && b != '\n'.code) {
+                return b == '<'.code
+            }
+            idx++
+        }
+        return false
     }
 
     fun mimeFromUrl(url: String): String {
@@ -101,13 +122,26 @@ class ImageDecryptInterceptor : Interceptor {
         }
 
         val url = request.url.toString()
+        val originalMediaType = body.contentType()
         val bytes = body.bytes()
-        if (bytes.isEmpty()) return response
+        if (bytes.isEmpty()) {
+            // Body was already consumed by body.bytes(); rebuild an empty ResponseBody cleanly.
+            return response.newBuilder()
+                .body(ByteArray(0).toResponseBody(originalMediaType))
+                .build()
+        }
 
-        val plainBytes = CoverCipher.decryptIfNeeded(bytes)
+        val plainBytes = try {
+            CoverCipher.decryptIfNeeded(bytes)
+        } catch (e: Exception) {
+            throw java.io.IOException("Failed to decrypt cover image: ${e.message}", e)
+        }
+
         val detectedMime = CoverCipher.sniffPlainImageMime(plainBytes)
             .ifEmpty { CoverCipher.mimeFromUrl(url) }
         return response.newBuilder()
+            .header("Content-Type", detectedMime)
+            .removeHeader("Content-Length")
             .body(plainBytes.toResponseBody(detectedMime.toMediaTypeOrNull()))
             .build()
     }

@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -33,10 +32,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
@@ -45,47 +41,30 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.huangguo.app.data.model.Drama
 import com.huangguo.app.data.model.OfficialCatalogDefaults
-import com.huangguo.app.data.repository.CatalogRepository
 import com.huangguo.app.ui.components.DramaPosterCard
-import kotlinx.coroutines.delay
+import com.huangguo.app.ui.state.SearchUiState
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SearchScreen(
-    apiBaseUrl: String,
+    searchState: SearchUiState,
     dramasById: Map<String, Drama>,
     searchHistory: List<String>,
     hotKeywords: List<String>,
-    catalogRepository: CatalogRepository,
+    onQueryChange: (String) -> Unit,
     onAddSearchTerm: (String) -> Unit,
     onRemoveSearchTerm: (String) -> Unit,
     onClearSearchHistory: () -> Unit,
-    onMergeDramas: (List<Drama>) -> Unit,
     onPlayDrama: (Drama) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var query by remember { mutableStateOf("") }
-    var remoteResults by remember { mutableStateOf<List<Drama>>(emptyList()) }
-    var isSearching by remember { mutableStateOf(false) }
+    val query = searchState.query
     val focusRequester = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
-        focusRequester.requestFocus()
-    }
-
-    LaunchedEffect(query, apiBaseUrl) {
-        val trimmed = query.trim()
-        if (trimmed.isEmpty()) {
-            remoteResults = emptyList()
-            isSearching = false
-            return@LaunchedEffect
+        if (query.isEmpty()) {
+            focusRequester.requestFocus()
         }
-        isSearching = true
-        delay(260)
-        val res = runCatching { catalogRepository.searchRemoteDramas(apiBaseUrl, trimmed) }.getOrDefault(emptyList())
-        remoteResults = res
-        if (res.isNotEmpty()) onMergeDramas(res)
-        isSearching = false
     }
 
     val localMatches = remember(query, dramasById) {
@@ -99,9 +78,9 @@ fun SearchScreen(
         }
     }
 
-    val mergedResults = remember(remoteResults, localMatches) {
+    val mergedResults = remember(searchState.remoteResults, localMatches) {
         val seen = linkedMapOf<String, Drama>()
-        remoteResults.forEach { seen[it.id] = it }
+        searchState.remoteResults.forEach { seen[it.id] = it }
         localMatches.forEach { seen.putIfAbsent(it.id, it) }
         seen.values.toList()
     }
@@ -114,12 +93,12 @@ fun SearchScreen(
     ) {
         OutlinedTextField(
             value = query,
-            onValueChange = { query = it },
+            onValueChange = onQueryChange,
             placeholder = { Text("输入剧名、关键词或题材...") },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
             trailingIcon = {
                 if (query.isNotEmpty()) {
-                    IconButton(onClick = { query = "" }) {
+                    IconButton(onClick = { onQueryChange("") }) {
                         Icon(Icons.Rounded.Close, contentDescription = "清除")
                     }
                 }
@@ -165,7 +144,7 @@ fun SearchScreen(
                                     InputChip(
                                         selected = false,
                                         onClick = {
-                                            query = term
+                                            onQueryChange(term)
                                             onAddSearchTerm(term)
                                         },
                                         label = { Text(term) },
@@ -201,7 +180,7 @@ fun SearchScreen(
                             words.forEach { word ->
                                 AssistChip(
                                     onClick = {
-                                        query = word
+                                        onQueryChange(word)
                                         onAddSearchTerm(word)
                                     },
                                     label = { Text(word) }
@@ -211,7 +190,7 @@ fun SearchScreen(
                     }
                 }
             }
-        } else if (isSearching && mergedResults.isEmpty()) {
+        } else if (searchState.isSearching && mergedResults.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
             }
@@ -224,12 +203,17 @@ fun SearchScreen(
                 )
             }
         } else {
+            val chunkedResults = remember(mergedResults) { mergedResults.chunked(2) }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 verticalArrangement = Arrangement.spacedBy(14.dp),
                 contentPadding = PaddingValues(bottom = 24.dp)
             ) {
-                items(mergedResults.chunked(2)) { pair ->
+                items(
+                    count = chunkedResults.size,
+                    key = { idx -> chunkedResults[idx].first().id }
+                ) { rowIdx ->
+                    val pair = chunkedResults[rowIdx]
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)

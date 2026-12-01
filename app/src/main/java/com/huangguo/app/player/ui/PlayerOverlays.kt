@@ -62,12 +62,13 @@ import com.huangguo.app.data.model.FitMode
 import com.huangguo.app.data.model.OfficialCatalogDefaults
 import com.huangguo.app.data.model.QualityPreference
 import com.huangguo.app.ui.theme.tabular
+import java.util.Locale
 
 fun formatPlayerTime(seconds: Double): String {
     val safe = seconds.toInt().coerceAtLeast(0)
     val m = safe / 60
     val s = safe % 60
-    return "%02d:%02d".format(m, s)
+    return String.format(Locale.US, "%02d:%02d", m, s)
 }
 
 @Composable
@@ -174,7 +175,7 @@ fun SpeedBoostBadge(rate: Float = 2.0f, modifier: Modifier = Modifier) {
                 modifier = Modifier.size(16.dp)
             )
             Text(
-                text = "${"%.1f".format(rate)}x 倍速播放中",
+                text = "${String.format(Locale.US, "%.1f", rate)}x 倍速播放中",
                 style = MaterialTheme.typography.labelLarge.tabular(),
                 color = Color(0xFFFCD34D)
             )

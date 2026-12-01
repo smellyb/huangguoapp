@@ -2,11 +2,16 @@ package com.huangguo.app.data.repository
 
 import com.huangguo.app.core.crypto.Dx150EdgeCrypto
 import com.huangguo.app.core.network.ApiClient
+import com.huangguo.app.core.util.suspendRunCatching
 import com.huangguo.app.data.model.EnvelopeResponse
 import com.huangguo.app.data.model.OfficialCatalogDefaults
 import com.huangguo.app.data.model.PlaybackDataDto
 import com.huangguo.app.data.model.PlaybackTicket
 import com.huangguo.app.data.parser.DramaMapper
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
 
@@ -20,6 +25,7 @@ class PlaybackRepository(
     )
 
     private val cache = ConcurrentHashMap<String, CachedTicket>()
+    private val inFlight = ConcurrentHashMap<String, CompletableDeferred<PlaybackTicket?>>()
 
     fun invalidate(baseUrl: String, dramaId: String, episodeNumber: Int) {
         val cleanBase = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
@@ -39,22 +45,66 @@ class PlaybackRepository(
     ): PlaybackTicket? {
         val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
         val key = "$base::$dramaId::$episodeNumber"
-        val now = System.currentTimeMillis()
-        if (forceRefresh) {
-            cache.remove(key)
-        } else {
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val now = System.currentTimeMillis()
+            if (forceRefresh) {
+                cache.remove(key)
+                return resolveAndCache(base, dramaId, episodeNumber, key)
+            }
+
             cache[key]?.let { entry ->
                 if (entry.expiresAtMs > now) return entry.ticket
                 cache.remove(key, entry)
             }
-        }
 
+            val existing = inFlight[key]
+            if (existing != null) {
+                try {
+                    return existing.await()
+                } catch (ce: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    continue
+                }
+            }
+
+            val deferred = CompletableDeferred<PlaybackTicket?>()
+            val raced = inFlight.putIfAbsent(key, deferred)
+            if (raced != null) {
+                try {
+                    return raced.await()
+                } catch (ce: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    continue
+                }
+            }
+
+            return try {
+                val resolved = resolveAndCache(base, dramaId, episodeNumber, key)
+                deferred.complete(resolved)
+                resolved
+            } catch (t: Throwable) {
+                deferred.completeExceptionally(t)
+                throw t
+            } finally {
+                inFlight.remove(key, deferred)
+            }
+        }
+    }
+
+    private suspend fun resolveAndCache(
+        base: String,
+        dramaId: String,
+        episodeNumber: Int,
+        key: String
+    ): PlaybackTicket? {
         // 1. Primary path: encrypted edge channel (dx150-edge-v1)
-        val encryptedTicket = runCatching {
+        val encryptedTicket = suspendRunCatching {
             edgeCrypto.resolveEncryptedPlayback(base, dramaId, episodeNumber)
         }.getOrNull()
         if (encryptedTicket != null) {
-            cache[key] = CachedTicket(encryptedTicket, now + PLAYBACK_TTL_MS)
+            putCache(key, encryptedTicket)
             return encryptedTicket
         }
 
@@ -65,7 +115,7 @@ class PlaybackRepository(
             "$base/api/videos/$encodedId/playback"
         )
         for (url in postEndpoints) {
-            val payload = runCatching {
+            val payload = suspendRunCatching {
                 apiClient.postJson(
                     url = url,
                     bodyJson = "",
@@ -84,13 +134,13 @@ class PlaybackRepository(
                     cdn = payload?.data?.cdn,
                     timestamp = payload?.data?.timestamp
                 )
-                cache[key] = CachedTicket(ticket, now + PLAYBACK_TTL_MS)
+                putCache(key, ticket)
                 return ticket
             }
         }
 
         // 3. Fallback: GET /api/videos/:id/play?ep=:ep
-        val playPayload = runCatching {
+        val playPayload = suspendRunCatching {
             apiClient.getJson(
                 url = "$base/api/videos/$encodedId/play?ep=$episodeNumber",
                 serializer = EnvelopeResponse.serializer(PlaybackDataDto.serializer()),
@@ -105,14 +155,26 @@ class PlaybackRepository(
                 streamUrl = rawUrl,
                 hevcUrl = playPayload.data?.videoUrlHevc?.trim()?.takeIf { it.isNotEmpty() }
             )
-            cache[key] = CachedTicket(ticket, now + PLAYBACK_TTL_MS)
+            putCache(key, ticket)
             return ticket
         }
 
         return null
     }
 
+    private fun putCache(key: String, ticket: PlaybackTicket) {
+        val now = System.currentTimeMillis()
+        if (cache.size >= MAX_CACHE_ENTRIES) {
+            cache.entries.removeIf { it.value.expiresAtMs <= now }
+            if (cache.size >= MAX_CACHE_ENTRIES) {
+                cache.keys.firstOrNull()?.let { cache.remove(it) }
+            }
+        }
+        cache[key] = CachedTicket(ticket, now + PLAYBACK_TTL_MS)
+    }
+
     companion object {
         private const val PLAYBACK_TTL_MS = 90_000L
+        private const val MAX_CACHE_ENTRIES = 64
     }
 }

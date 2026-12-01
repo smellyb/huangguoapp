@@ -1,8 +1,10 @@
 package com.huangguo.app.core.network
 
-import com.huangguo.app.data.model.OfficialChannel
+import com.huangguo.app.core.util.awaitResponse
 import com.huangguo.app.data.model.OfficialCatalogDefaults
+import com.huangguo.app.data.model.OfficialChannel
 import com.huangguo.app.data.model.ServerLine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -43,9 +45,10 @@ class PublishLinesClient(
         )
         for (src in sources) {
             try {
+                val req = Request.Builder().url(src).get().build()
+                val response = probeClient.newCall(req).awaitResponse()
                 val script = withContext(Dispatchers.IO) {
-                    val req = Request.Builder().url(src).get().build()
-                    probeClient.newCall(req).execute().use { res ->
+                    response.use { res ->
                         if (res.isSuccessful) res.body?.string() else null
                     }
                 }
@@ -59,7 +62,9 @@ class PublishLinesClient(
                         )
                     }
                 }
-            } catch (_: Throwable) {
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
                 // try next publish source
             }
         }
@@ -70,32 +75,39 @@ class PublishLinesClient(
         )
     }
 
-    suspend fun testLineLatency(rawUrl: String): LatencyResult = withContext(Dispatchers.IO) {
+    suspend fun testLineLatency(rawUrl: String): LatencyResult {
         val cleanUrl = rawUrl.trim().trimEnd('/')
         if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
-            return@withContext LatencyResult(ok = false, latencyMs = 0, error = "无效 URL")
+            return LatencyResult(ok = false, latencyMs = 0, error = "无效 URL")
         }
-        val startNs = System.nanoTime()
-        try {
+        return try {
+            val apiStartNs = System.nanoTime()
             val apiReq = Request.Builder()
                 .url("$cleanUrl/api/videos?page=1&size=1")
                 .header("Accept", "application/json")
                 .get()
                 .build()
-            probeClient.newCall(apiReq).execute().use { res ->
-                val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(12)
-                if (res.isSuccessful) {
-                    return@withContext LatencyResult(ok = true, latencyMs = elapsedMs)
-                }
-                val rootReq = Request.Builder().url(cleanUrl).get().build()
-                probeClient.newCall(rootReq).execute().use { rootRes ->
-                    val rootElapsed = ((System.nanoTime() - startNs) / 1_000_000L).toInt().coerceAtLeast(15)
-                    if (rootRes.isSuccessful) {
-                        return@withContext LatencyResult(ok = true, latencyMs = rootElapsed)
-                    }
-                }
-                LatencyResult(ok = false, latencyMs = 0, error = "HTTP ${res.code}")
+            val apiRes = probeClient.newCall(apiReq).awaitResponse()
+            val apiCode = apiRes.code
+            val apiOk = apiRes.isSuccessful
+            apiRes.close()
+            if (apiOk) {
+                val elapsedMs = ((System.nanoTime() - apiStartNs) / 1_000_000L).toInt().coerceAtLeast(12)
+                return LatencyResult(ok = true, latencyMs = elapsedMs)
             }
+
+            val rootStartNs = System.nanoTime()
+            val rootReq = Request.Builder().url(cleanUrl).get().build()
+            val rootRes = probeClient.newCall(rootReq).awaitResponse()
+            val rootOk = rootRes.isSuccessful
+            rootRes.close()
+            if (rootOk) {
+                val rootElapsed = ((System.nanoTime() - rootStartNs) / 1_000_000L).toInt().coerceAtLeast(15)
+                return LatencyResult(ok = true, latencyMs = rootElapsed)
+            }
+            LatencyResult(ok = false, latencyMs = 0, error = "HTTP $apiCode")
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             LatencyResult(ok = false, latencyMs = 0, error = e.message ?: "连接失败")
         }
@@ -145,19 +157,20 @@ class PublishLinesClient(
         defaultTag: String,
         defaultBaseMs: Int
     ): List<ServerLine> {
-        val match = Regex("""const\s+$varName\s*=\s*(\[[\s\S]*?\]);""").find(jsCode) ?: return emptyList()
+        val match = Regex("""(?:const|let|var)\s+$varName\s*=\s*(\[[\s\S]*?\])\s*;?""").find(jsCode)
+            ?: return emptyList()
         val arrayLiteral = match.groupValues[1]
         // Convert JS object literal keys/single quotes to JSON safely for standard publish.js format
         val jsonText = arrayLiteral
-            .replace(Regex(""",\s*([}\]])"""), "$1")
-            .replace(Regex("""([{\[,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:"""), "$1\"$2\":")
+            .replace(TRAILING_COMMA_REGEX, "$1")
+            .replace(UNQUOTED_KEY_REGEX, "$1\"$2\":")
             .replace('\'', '"')
         return try {
             val arr = JSONArray(jsonText)
             buildList {
                 for (i in 0 until arr.length()) {
                     val obj = arr.optJSONObject(i) ?: continue
-                    val url = obj.optString("url").trim()
+                    val url = obj.optString("url").trim().trimEnd('/')
                     if (url.isEmpty()) continue
                     val ms = when {
                         obj.has("baseMs") -> obj.optInt("baseMs", defaultBaseMs)
@@ -183,6 +196,9 @@ class PublishLinesClient(
     }
 
     companion object {
+        private val TRAILING_COMMA_REGEX = Regex(""",\s*([}\]])""")
+        private val UNQUOTED_KEY_REGEX = Regex("""([{\[,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:""")
+
         val DEFAULT_SPEED_LINES: List<ServerLine> = listOf(
             ServerLine("speed-1", "国内直连线路 01 (极速免翻)", "https://zv8c.zekpkeusp.cc", "direct", "推荐", 22),
             ServerLine("speed-2", "国内直连线路 02 (高速免代理)", "https://bgskg.kplsifomz.cc", "direct", "极速", 28),

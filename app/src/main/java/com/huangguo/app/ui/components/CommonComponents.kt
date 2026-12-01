@@ -48,6 +48,7 @@ import com.huangguo.app.data.model.Drama
 import com.huangguo.app.data.model.DramaCategory
 import com.huangguo.app.data.model.Topic
 import com.huangguo.app.ui.theme.tabular
+import java.util.Locale
 
 @Composable
 fun BrandLogo(compact: Boolean = false, modifier: Modifier = Modifier) {
@@ -242,7 +243,7 @@ fun DramaPosterCard(
                 )
                 drama.rating?.let { score ->
                     Text(
-                        text = "${"%.1f".format(score)}分",
+                        text = "${String.format(Locale.US, "%.1f", score)}分",
                         style = MaterialTheme.typography.labelSmall.tabular().copy(fontWeight = FontWeight.Bold),
                         color = Color(0xFFFCD34D),
                         maxLines = 1

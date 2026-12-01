@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.dp
 import com.huangguo.app.core.database.FollowedDramaEntity
 import com.huangguo.app.core.database.WatchHistoryEntity
 import com.huangguo.app.data.model.Drama
+import com.huangguo.app.data.parser.DramaMapper
 import com.huangguo.app.data.repository.LibraryRepository
 import com.huangguo.app.ui.components.DramaCoverImage
 import com.huangguo.app.ui.theme.tabular
@@ -65,7 +66,6 @@ fun FollowingScreen(
     followedEntities: List<FollowedDramaEntity>,
     watchHistory: List<WatchHistoryEntity>,
     dramasById: Map<String, Drama>,
-    libraryRepository: LibraryRepository,
     onEnsureDetail: (String) -> Unit,
     onPlayDrama: (Drama, Int?, Double?) -> Unit,
     onToggleFollow: (String) -> Unit,
@@ -94,7 +94,7 @@ fun FollowingScreen(
     val rows = remember(followedEntities, dramasById, historyById) {
         followedEntities.map { entity ->
             val live = dramasById[entity.dramaId]
-            val drama = live ?: libraryRepository.followedEntityToDrama(entity)
+            val drama = live ?: DramaMapper.followedEntityToDrama(entity)
             val hist = historyById[entity.dramaId]
             val updateBadge = LibraryRepository.detectFollowUpdateBadge(live, entity, hist)
             val progressFraction = if (hist != null) {

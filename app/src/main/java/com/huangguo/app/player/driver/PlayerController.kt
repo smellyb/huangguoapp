@@ -1,6 +1,7 @@
 package com.huangguo.app.player.driver
 
 import android.content.Context
+import com.huangguo.app.core.util.suspendRunCatching
 import com.huangguo.app.data.model.Drama
 import com.huangguo.app.data.model.FitMode
 import com.huangguo.app.data.model.QualityPreference
@@ -44,6 +45,7 @@ class PlayerController(
     private var activeQuality: QualityPreference = QualityPreference.AUTO
     private var watchdogJob: Job? = null
     private var loadJob: Job? = null
+    private var prewarmJob: Job? = null
     private var prewarmTriggeredForSession: String? = null
     private var lastSavedSec: Double = -10.0
 
@@ -112,6 +114,7 @@ class PlayerController(
         nextPair: Pair<Drama, Int>?
     ) {
         saveCurrentProgress(force = true)
+        prewarmJob?.cancel()
         activeBaseUrl = baseUrl
         activeDrama = drama
         activeQuality = quality
@@ -135,11 +138,18 @@ class PlayerController(
 
     fun updateSessionConfig(baseUrl: String, quality: QualityPreference, nextPair: Pair<Drama, Int>?) {
         val baseChanged = activeBaseUrl != baseUrl
+        val qualityChanged = activeQuality != quality
+        val nextChanged = nextEpisodePair != nextPair
         activeBaseUrl = baseUrl
         activeQuality = quality
         nextEpisodePair = nextPair
-        if (baseChanged && activeDrama != null) {
-            resolveAndPlayCurrent(forceRefreshToken = true, preserveSeconds = reducer.state.currentTimeSeconds)
+        if ((baseChanged || qualityChanged) && activeDrama != null) {
+            prewarmJob?.cancel()
+            prewarmTriggeredForSession = null
+            resolveAndPlayCurrent(forceRefreshToken = baseChanged, preserveSeconds = reducer.state.currentTimeSeconds)
+        } else if (nextChanged && reducer.state.phase == NativePlaybackPhase.READY) {
+            prewarmTriggeredForSession = null
+            maybePrewarmNext()
         }
     }
 
@@ -193,6 +203,7 @@ class PlayerController(
         saveCurrentProgress(force = true)
         watchdogJob?.cancel()
         loadJob?.cancel()
+        prewarmJob?.cancel()
         reducer.clearSession()
         pool.stopAll()
         syncState()
@@ -210,7 +221,7 @@ class PlayerController(
             if (forceRefreshToken) {
                 playbackRepository.invalidate(base, drama.id, epNum)
             }
-            val ticket = runCatching {
+            val ticket = suspendRunCatching {
                 playbackRepository.fetchEpisodePlayback(base, drama.id, epNum, forceRefresh = forceRefreshToken)
             }.getOrNull()
 
@@ -250,8 +261,9 @@ class PlayerController(
 
         val base = activeBaseUrl
         val quality = activeQuality
-        scope.launch {
-            val ticket = runCatching {
+        prewarmJob?.cancel()
+        prewarmJob = scope.launch {
+            val ticket = suspendRunCatching {
                 playbackRepository.fetchEpisodePlayback(base, next.first.id, next.second, forceRefresh = false)
             }.getOrNull() ?: return@launch
             if (!reducer.isCurrentSession(sid)) return@launch

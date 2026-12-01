@@ -81,6 +81,9 @@ interface FollowedDramaDao {
     @Query("SELECT * FROM followed_dramas WHERE dramaId = :dramaId LIMIT 1")
     suspend fun getById(dramaId: String): FollowedDramaEntity?
 
+    @Query("SELECT * FROM followed_dramas WHERE dramaId IN (:dramaIds)")
+    suspend fun getByIds(dramaIds: List<String>): List<FollowedDramaEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: FollowedDramaEntity)
 
@@ -98,6 +101,9 @@ interface WatchHistoryDao {
 
     @Query("SELECT * FROM watch_history WHERE dramaId = :dramaId LIMIT 1")
     suspend fun getById(dramaId: String): WatchHistoryEntity?
+
+    @Query("SELECT * FROM watch_history WHERE dramaId IN (:dramaIds)")
+    suspend fun getByIds(dramaIds: List<String>): List<WatchHistoryEntity>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(entity: WatchHistoryEntity)
@@ -146,6 +152,9 @@ interface LikedEpisodeDao {
 interface DownloadEpisodeDao {
     @Query("SELECT * FROM download_episodes ORDER BY createdAt DESC")
     fun observeAll(): Flow<List<DownloadEpisodeEntity>>
+
+    @Query("SELECT * FROM download_episodes ORDER BY createdAt DESC")
+    suspend fun getAllOnce(): List<DownloadEpisodeEntity>
 
     @Query("SELECT * FROM download_episodes WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): DownloadEpisodeEntity?

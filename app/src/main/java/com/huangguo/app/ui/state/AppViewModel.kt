@@ -11,6 +11,7 @@ import com.huangguo.app.core.database.FollowedDramaEntity
 import com.huangguo.app.core.database.WatchHistoryEntity
 import com.huangguo.app.core.datastore.AppSettings
 import com.huangguo.app.core.network.PublishLinesClient
+import com.huangguo.app.core.util.suspendRunCatching
 import com.huangguo.app.data.model.ApiTestResult
 import com.huangguo.app.data.model.AppThemeMode
 import com.huangguo.app.data.model.Drama
@@ -22,6 +23,12 @@ import com.huangguo.app.data.model.RankingType
 import com.huangguo.app.data.model.ServerLine
 import com.huangguo.app.data.model.Topic
 import com.huangguo.app.data.model.VersionCheckResult
+import com.huangguo.app.data.parser.DramaMapper
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -29,10 +36,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
 
@@ -61,8 +68,46 @@ data class HomeUiState(
     val rankingsLoading: Boolean = false
 )
 
+data class HomeBrowseState(
+    val activeChannel: DramaCategory = DramaCategory.ALL,
+    val channelSubFilter: String = "latest",
+    val selectedRankingTab: RankingType = RankingType.HOT,
+    val selectedTag: String? = null,
+    val selectedTopic: Topic? = null,
+    val channelDramas: List<Drama> = emptyList(),
+    val channelPage: Int = 1,
+    val channelTotal: Int = 0,
+    val channelHasMore: Boolean = false,
+    val isChannelLoading: Boolean = false,
+    val isChannelLoadingMore: Boolean = false,
+    val tagDramas: List<Drama> = emptyList(),
+    val isTagLoading: Boolean = false,
+    val topicDramas: List<Drama> = emptyList(),
+    val topicPage: Int = 1,
+    val topicHasMore: Boolean = false,
+    val isTopicLoading: Boolean = false,
+    val isTopicLoadingMore: Boolean = false
+)
+
+data class SearchUiState(
+    val query: String = "",
+    val remoteResults: List<Drama> = emptyList(),
+    val isSearching: Boolean = false
+)
+
+data class LineSelectorUiState(
+    val directLines: List<ServerLine> = PublishLinesClient.DEFAULT_SPEED_LINES,
+    val permLines: List<ServerLine> = PublishLinesClient.DEFAULT_PERMANENT_DOMAINS,
+    val customLines: List<ServerLine> = emptyList(),
+    val isSyncing: Boolean = false,
+    val isTestingAll: Boolean = false
+)
+
 class AppViewModel(application: Application) : AndroidViewModel(application) {
-    val container: AppContainer = (application as HuangguoApplication).container
+    private val container: AppContainer = (application as HuangguoApplication).container
+
+    val playerOkHttpClient get() = container.okHttpClient
+    val playbackRepository get() = container.playbackRepository
 
     val settings: StateFlow<AppSettings> = container.settingsStore.settingsFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppSettings())
@@ -84,11 +129,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     val downloadEntities: StateFlow<List<DownloadEpisodeEntity>> = container.libraryRepository.downloadsFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    private val _offlineCacheBytes = MutableStateFlow(0L)
+    val offlineCacheBytes: StateFlow<Long> = _offlineCacheBytes.asStateFlow()
+
     private val _dramasById = MutableStateFlow<Map<String, Drama>>(emptyMap())
     val dramasById: StateFlow<Map<String, Drama>> = _dramasById.asStateFlow()
 
     private val _homeState = MutableStateFlow(HomeUiState())
     val homeState: StateFlow<HomeUiState> = _homeState.asStateFlow()
+
+    private val _homeBrowseState = MutableStateFlow(HomeBrowseState())
+    val homeBrowseState: StateFlow<HomeBrowseState> = _homeBrowseState.asStateFlow()
+
+    private val _searchState = MutableStateFlow(SearchUiState())
+    val searchState: StateFlow<SearchUiState> = _searchState.asStateFlow()
+
+    private val _lineSelectorState = MutableStateFlow(LineSelectorUiState())
+    val lineSelectorState: StateFlow<LineSelectorUiState> = _lineSelectorState.asStateFlow()
 
     private val _hotSearchWords = MutableStateFlow<List<String>>(emptyList())
     val hotSearchWords: StateFlow<List<String>> = _hotSearchWords.asStateFlow()
@@ -124,22 +181,105 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val loadingDetailKeys = ConcurrentHashMap.newKeySet<String>()
     private var lastLoadedBase: String? = null
 
+    private var homeLoadJob: Job? = null
+    private var rankingJob: Job? = null
+    private var hotKeywordsJob: Job? = null
+    private var channelJob: Job? = null
+    private var tagJob: Job? = null
+    private var topicJob: Job? = null
+    private var searchJob: Job? = null
+    private var lineTestJob: Job? = null
+    private var lineSyncJob: Job? = null
+
     init {
+        // Observe raw DataStore flow so first network load waits for persisted apiBaseUrl
         viewModelScope.launch {
-            settings.map { it.apiBaseUrl }.collect { baseUrl ->
-                val baseChanged = lastLoadedBase != null && lastLoadedBase != baseUrl
-                lastLoadedBase = baseUrl
-                if (baseChanged) {
-                    container.apiClient.clearCache()
-                    container.playbackRepository.clearAll()
-                    loadedDetailKeys.clear()
-                    loadingDetailKeys.clear()
+            container.settingsStore.settingsFlow
+                .map { it.apiBaseUrl }
+                .distinctUntilChanged()
+                .collect { baseUrl ->
+                    val baseChanged = lastLoadedBase != null && lastLoadedBase != baseUrl
+                    lastLoadedBase = baseUrl
+                    if (baseChanged) {
+                        cancelBrowseAndSearchJobs()
+                        container.apiClient.clearCache()
+                        container.playbackRepository.clearAll()
+                        loadedDetailKeys.clear()
+                        loadingDetailKeys.clear()
+                        _homeState.update { it.copy(rankingsCache = emptyMap()) }
+                        reloadActiveSubViews(baseUrl)
+                    }
+                    loadHome(baseUrl, forceRefresh = baseChanged)
+                    loadHotKeywords(baseUrl)
+                    loadRanking(_homeBrowseState.value.selectedRankingTab, forceRefresh = baseChanged, baseUrl = baseUrl)
                 }
-                loadHome(baseUrl, forceRefresh = baseChanged)
-                loadHotKeywords(baseUrl)
+        }
+
+        // Sync download coordinator config & line selector lists with persisted settings
+        viewModelScope.launch {
+            container.settingsStore.settingsFlow.collect { s ->
+                container.downloadCoordinator.updateSettings(s.apiBaseUrl, s.preferredQuality)
+                _lineSelectorState.update { cur ->
+                    cur.copy(
+                        directLines = mergeLineStatus(
+                            s.syncedDirectLines.ifEmpty { PublishLinesClient.DEFAULT_SPEED_LINES },
+                            cur.directLines
+                        ),
+                        permLines = mergeLineStatus(
+                            s.syncedPermLines.ifEmpty { PublishLinesClient.DEFAULT_PERMANENT_DOMAINS },
+                            cur.permLines
+                        ),
+                        customLines = mergeLineStatus(s.customLines, cur.customLines)
+                    )
+                }
             }
         }
+
+        // Recompute offline disk usage off the main thread when download list updates
+        viewModelScope.launch {
+            container.libraryRepository.downloadsFlow.collect {
+                refreshOfflineCacheBytes()
+            }
+        }
+
         checkAppVersion(forceRefresh = false)
+    }
+
+    private fun mergeLineStatus(target: List<ServerLine>, existing: List<ServerLine>): List<ServerLine> {
+        if (existing.isEmpty()) return target
+        val statusByUrl = existing.associateBy { it.url.trimEnd('/').lowercase() }
+        return target.map { line ->
+            val prev = statusByUrl[line.url.trimEnd('/').lowercase()]
+            if (prev != null && prev.status != "idle" && line.status == "idle") {
+                line.copy(status = prev.status, latencyMs = prev.latencyMs, errorMessage = prev.errorMessage)
+            } else line
+        }
+    }
+
+    private fun cancelBrowseAndSearchJobs() {
+        homeLoadJob?.cancel()
+        rankingJob?.cancel()
+        hotKeywordsJob?.cancel()
+        channelJob?.cancel()
+        tagJob?.cancel()
+        topicJob?.cancel()
+        searchJob?.cancel()
+    }
+
+    private fun reloadActiveSubViews(baseUrl: String) {
+        val browse = _homeBrowseState.value
+        browse.selectedTopic?.let { fetchTopicPage(it, page = 1, append = false, baseUrl = baseUrl) }
+        browse.selectedTag?.let { fetchTagList(it, baseUrl = baseUrl) }
+        if (browse.activeChannel != DramaCategory.ALL &&
+            browse.activeChannel != DramaCategory.RANKINGS &&
+            browse.activeChannel != DramaCategory.TOPICS
+        ) {
+            fetchChannelPage(browse.activeChannel, browse.channelSubFilter, page = 1, append = false, baseUrl = baseUrl)
+        }
+        val query = _searchState.value.query.trim()
+        if (query.isNotEmpty()) {
+            triggerRemoteSearch(query, baseUrl = baseUrl, debounceMs = 0L)
+        }
     }
 
     fun showToast(message: String) {
@@ -148,6 +288,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openLineModal() {
         _lineModalOpen.value = true
+        testAllLines(autoSelectFastest = false)
     }
 
     fun closeLineModal() {
@@ -156,10 +297,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openDownloadsSheet() {
         _downloadsSheetOpen.value = true
+        refreshOfflineCacheBytes()
     }
 
     fun closeDownloadsSheet() {
         _downloadsSheetOpen.value = false
+    }
+
+    private fun refreshOfflineCacheBytes() {
+        viewModelScope.launch {
+            _offlineCacheBytes.value = container.downloadCoordinator.getOfflineCacheBytes()
+        }
     }
 
     fun cacheEpisode(drama: Drama, episodeNumber: Int) {
@@ -183,101 +331,438 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun removeDownload(id: String) = container.downloadCoordinator.removeDownload(id)
 
-    fun getOfflineCacheBytes(): Long = container.downloadCoordinator.getOfflineCacheBytes()
-
     fun loadHome(baseUrl: String = settings.value.apiBaseUrl, forceRefresh: Boolean = false) {
-        viewModelScope.launch {
+        homeLoadJob?.cancel()
+        homeLoadJob = viewModelScope.launch {
             val isPullRefresh = !_homeState.value.loading && forceRefresh
-            _homeState.value = _homeState.value.copy(
-                loading = _homeState.value.sections.latest.isEmpty() && !isPullRefresh,
-                refreshing = isPullRefresh,
-                errorMessage = null
-            )
+            _homeState.update {
+                it.copy(
+                    loading = it.sections.latest.isEmpty() && !isPullRefresh,
+                    refreshing = isPullRefresh,
+                    errorMessage = null
+                )
+            }
             try {
-                val sections = container.catalogRepository.loadHomeSections(baseUrl, forceRefresh)
-                val allTopics = container.catalogRepository.fetchTopics(baseUrl, forceRefresh)
-                    .ifEmpty { sections.topics }
-                val tags = container.catalogRepository.fetchOfficialTags(baseUrl)
+                val (sections, allTopics, tags) = coroutineScope {
+                    val sectionsDeferred = async {
+                        container.catalogRepository.loadHomeSections(baseUrl, forceRefresh)
+                    }
+                    val topicsDeferred = async {
+                        suspendRunCatching {
+                            container.catalogRepository.fetchTopics(baseUrl, forceRefresh)
+                        }.getOrDefault(emptyList())
+                    }
+                    val tagsDeferred = async {
+                        suspendRunCatching {
+                            container.catalogRepository.fetchOfficialTags(baseUrl)
+                        }.getOrDefault(emptyList())
+                    }
+                    val loadedSections = sectionsDeferred.await()
+                    val loadedTopics = topicsDeferred.await().ifEmpty { loadedSections.topics }
+                    val loadedTags = tagsDeferred.await()
+                    Triple(loadedSections, loadedTopics, loadedTags)
+                }
 
                 val allDramas = (sections.original + sections.featured + sections.latest + sections.hot)
                 mergeDramasIntoStore(allDramas)
 
-                _homeState.value = _homeState.value.copy(
-                    loading = false,
-                    refreshing = false,
-                    errorMessage = null,
-                    sections = sections,
-                    allTopics = allTopics,
-                    tagCategories = tags
-                )
+                _homeState.update {
+                    it.copy(
+                        loading = false,
+                        refreshing = false,
+                        errorMessage = null,
+                        sections = sections,
+                        allTopics = allTopics,
+                        tagCategories = tags
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
-                _homeState.value = _homeState.value.copy(
-                    loading = false,
-                    refreshing = false,
-                    errorMessage = e.message ?: "网络加载受阻，可重试或切换线路"
+                _homeState.update {
+                    it.copy(
+                        loading = false,
+                        refreshing = false,
+                        errorMessage = e.message ?: "网络加载受阻，可重试或切换线路"
+                    )
+                }
+            }
+        }
+    }
+
+    fun loadRanking(
+        type: RankingType,
+        forceRefresh: Boolean = false,
+        baseUrl: String = settings.value.apiBaseUrl
+    ) {
+        if (!forceRefresh && _homeState.value.rankingsCache[type]?.isNotEmpty() == true) return
+        rankingJob?.cancel()
+        rankingJob = viewModelScope.launch {
+            _homeState.update { it.copy(rankingsLoading = true) }
+            val list = suspendRunCatching {
+                container.catalogRepository.fetchRankings(baseUrl, type, 1, 20, forceRefresh)
+            }.getOrDefault(emptyList())
+            mergeDramasIntoStore(list)
+            _homeState.update {
+                it.copy(
+                    rankingsLoading = false,
+                    rankingsCache = it.rankingsCache + (type to list)
                 )
             }
         }
     }
 
-    fun loadRanking(type: RankingType, forceRefresh: Boolean = false) {
-        viewModelScope.launch {
-            if (!forceRefresh && _homeState.value.rankingsCache[type]?.isNotEmpty() == true) return@launch
-            _homeState.value = _homeState.value.copy(rankingsLoading = true)
-            val list = runCatching {
-                container.catalogRepository.fetchRankings(settings.value.apiBaseUrl, type, 1, 20, forceRefresh)
-            }.getOrDefault(emptyList())
-            mergeDramasIntoStore(list)
-            _homeState.value = _homeState.value.copy(
-                rankingsLoading = false,
-                rankingsCache = _homeState.value.rankingsCache + (type to list)
+    // ---- Home Channel / Tag / Topic Browse Actions ----
+
+    fun selectHomeChannel(channel: DramaCategory, subFilter: String? = null) {
+        val resolvedSub = subFilter ?: if (channel == DramaCategory.ORIGINAL) "all" else "latest"
+        _homeBrowseState.update {
+            it.copy(
+                activeChannel = channel,
+                channelSubFilter = resolvedSub,
+                selectedTag = null,
+                selectedTopic = null
+            )
+        }
+        when (channel) {
+            DramaCategory.ALL, DramaCategory.RANKINGS -> {
+                loadRanking(_homeBrowseState.value.selectedRankingTab)
+            }
+            DramaCategory.TOPICS -> Unit
+            else -> fetchChannelPage(channel, resolvedSub, page = 1, append = false)
+        }
+    }
+
+    fun setChannelSubFilter(subFilter: String) {
+        val current = _homeBrowseState.value
+        if (current.channelSubFilter == subFilter) return
+        _homeBrowseState.update { it.copy(channelSubFilter = subFilter) }
+        if (current.activeChannel != DramaCategory.ALL &&
+            current.activeChannel != DramaCategory.RANKINGS &&
+            current.activeChannel != DramaCategory.TOPICS
+        ) {
+            fetchChannelPage(current.activeChannel, subFilter, page = 1, append = false)
+        }
+    }
+
+    fun loadMoreChannel() {
+        val cur = _homeBrowseState.value
+        if (cur.isChannelLoading || cur.isChannelLoadingMore || !cur.channelHasMore) return
+        fetchChannelPage(cur.activeChannel, cur.channelSubFilter, page = cur.channelPage + 1, append = true)
+    }
+
+    private fun fetchChannelPage(
+        channel: DramaCategory,
+        subFilter: String,
+        page: Int,
+        append: Boolean,
+        baseUrl: String = settings.value.apiBaseUrl
+    ) {
+        if (!append) channelJob?.cancel()
+        channelJob = viewModelScope.launch {
+            _homeBrowseState.update {
+                if (append) it.copy(isChannelLoadingMore = true)
+                else it.copy(isChannelLoading = true, channelPage = 1)
+            }
+            val res = suspendRunCatching {
+                container.catalogRepository.fetchChannelDramas(
+                    baseUrl = baseUrl,
+                    channel = channel,
+                    page = page,
+                    sortMode = subFilter,
+                    subFilter = subFilter,
+                    size = 24
+                )
+            }.getOrNull()
+            if (res != null) {
+                mergeDramasIntoStore(res.dramas)
+                _homeBrowseState.update { cur ->
+                    val merged = if (append) {
+                        (cur.channelDramas + res.dramas).distinctBy { it.id }
+                    } else {
+                        res.dramas
+                    }
+                    cur.copy(
+                        channelDramas = merged,
+                        channelPage = page,
+                        channelTotal = res.total,
+                        channelHasMore = res.hasMore,
+                        isChannelLoading = false,
+                        isChannelLoadingMore = false
+                    )
+                }
+            } else {
+                _homeBrowseState.update { cur ->
+                    if (append) cur.copy(isChannelLoadingMore = false)
+                    else cur.copy(
+                        channelDramas = emptyList(),
+                        channelHasMore = false,
+                        isChannelLoading = false
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectRankingTab(type: RankingType) {
+        _homeBrowseState.update { it.copy(selectedRankingTab = type) }
+        loadRanking(type)
+    }
+
+    fun selectTag(tag: String?) {
+        _homeBrowseState.update { it.copy(selectedTag = tag, selectedTopic = null) }
+        if (tag != null) {
+            fetchTagList(tag)
+        } else {
+            tagJob?.cancel()
+        }
+    }
+
+    private fun fetchTagList(tag: String, baseUrl: String = settings.value.apiBaseUrl) {
+        tagJob?.cancel()
+        tagJob = viewModelScope.launch {
+            _homeBrowseState.update { it.copy(isTagLoading = true) }
+            val res = suspendRunCatching {
+                container.catalogRepository.fetchDramasByTag(baseUrl, tag, page = 1, size = 36)
+            }.getOrNull()
+            val list = res?.dramas.orEmpty()
+            if (list.isNotEmpty()) mergeDramasIntoStore(list)
+            _homeBrowseState.update { it.copy(tagDramas = list, isTagLoading = false) }
+        }
+    }
+
+    fun selectTopic(topic: Topic?) {
+        _homeBrowseState.update { it.copy(selectedTopic = topic) }
+        if (topic != null) {
+            fetchTopicPage(topic, page = 1, append = false)
+        } else {
+            topicJob?.cancel()
+        }
+    }
+
+    fun loadMoreTopic() {
+        val cur = _homeBrowseState.value
+        val topic = cur.selectedTopic ?: return
+        if (cur.isTopicLoading || cur.isTopicLoadingMore || !cur.topicHasMore) return
+        fetchTopicPage(topic, page = cur.topicPage + 1, append = true)
+    }
+
+    private fun fetchTopicPage(
+        topic: Topic,
+        page: Int,
+        append: Boolean,
+        baseUrl: String = settings.value.apiBaseUrl
+    ) {
+        if (!append) topicJob?.cancel()
+        topicJob = viewModelScope.launch {
+            _homeBrowseState.update {
+                if (append) it.copy(isTopicLoadingMore = true)
+                else it.copy(isTopicLoading = true, topicPage = 1)
+            }
+            val res = suspendRunCatching {
+                container.catalogRepository.fetchTopicDetail(baseUrl, topic.slug ?: topic.id, page = page, size = 24)
+            }.getOrNull()
+            if (res != null) {
+                if (res.dramas.isNotEmpty()) mergeDramasIntoStore(res.dramas)
+                _homeBrowseState.update { cur ->
+                    val merged = if (append) {
+                        (cur.topicDramas + res.dramas).distinctBy { it.id }
+                    } else {
+                        res.dramas
+                    }
+                    cur.copy(
+                        topicDramas = merged,
+                        topicPage = page,
+                        topicHasMore = res.hasMore,
+                        isTopicLoading = false,
+                        isTopicLoadingMore = false
+                    )
+                }
+            } else {
+                _homeBrowseState.update { cur ->
+                    if (append) cur.copy(isTopicLoadingMore = false)
+                    else cur.copy(topicDramas = emptyList(), topicHasMore = false, isTopicLoading = false)
+                }
+            }
+        }
+    }
+
+    fun resetHomeBrowse() {
+        channelJob?.cancel()
+        tagJob?.cancel()
+        topicJob?.cancel()
+        _homeBrowseState.update {
+            it.copy(
+                activeChannel = DramaCategory.ALL,
+                selectedTag = null,
+                selectedTopic = null
             )
         }
     }
 
-    private fun loadHotKeywords(baseUrl: String) {
+    // ---- Search Actions ----
+
+    fun updateSearchQuery(query: String) {
+        _searchState.update { it.copy(query = query) }
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) {
+            searchJob?.cancel()
+            _searchState.update { it.copy(remoteResults = emptyList(), isSearching = false) }
+        } else {
+            triggerRemoteSearch(trimmed, settings.value.apiBaseUrl, debounceMs = 260L)
+        }
+    }
+
+    private fun triggerRemoteSearch(trimmed: String, baseUrl: String, debounceMs: Long) {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
+            _searchState.update { it.copy(isSearching = true) }
+            if (debounceMs > 0L) delay(debounceMs)
+            val res = suspendRunCatching {
+                container.catalogRepository.searchRemoteDramas(baseUrl, trimmed)
+            }.getOrDefault(emptyList())
+            if (res.isNotEmpty()) mergeDramasIntoStore(res)
+            _searchState.update { it.copy(remoteResults = res, isSearching = false) }
+        }
+    }
+
+    // ---- Line Selector Actions ----
+
+    fun testAllLines(autoSelectFastest: Boolean) {
+        if (_lineSelectorState.value.isTestingAll) return
+        lineTestJob?.cancel()
+        lineTestJob = viewModelScope.launch {
+            _lineSelectorState.update { it.copy(isTestingAll = true) }
+            val snap = _lineSelectorState.value
+            val (testedDirect, testedPerm, testedCustom) = coroutineScope {
+                val d = async { container.publishLinesClient.testAllLines(snap.directLines) }
+                val p = async { container.publishLinesClient.testAllLines(snap.permLines) }
+                val c = async { container.publishLinesClient.testAllLines(snap.customLines) }
+                Triple(d.await(), p.await(), c.await())
+            }
+            _lineSelectorState.update {
+                it.copy(
+                    directLines = testedDirect,
+                    permLines = testedPerm,
+                    customLines = testedCustom,
+                    isTestingAll = false
+                )
+            }
+            if (autoSelectFastest) {
+                val fastest = (testedDirect + testedPerm + testedCustom)
+                    .filter { it.status == "online" && it.latencyMs != null }
+                    .minByOrNull { it.latencyMs!! }
+                if (fastest != null) {
+                    selectLine(fastest.url, fastest.name)
+                    closeLineModal()
+                } else {
+                    showToast("测速完成，暂无在线节点")
+                }
+            }
+        }
+    }
+
+    fun syncPublishLines() {
+        if (_lineSelectorState.value.isSyncing) return
+        lineSyncJob?.cancel()
+        lineSyncJob = viewModelScope.launch {
+            _lineSelectorState.update { it.copy(isSyncing = true) }
+            val synced = container.publishLinesClient.syncFromPublishPage()
+            val (testedDirect, testedPerm) = coroutineScope {
+                val d = async { container.publishLinesClient.testAllLines(synced.direct) }
+                val p = async { container.publishLinesClient.testAllLines(synced.permanent) }
+                d.await() to p.await()
+            }
+            container.settingsStore.saveSyncedLines(testedDirect, testedPerm)
+            _lineSelectorState.update {
+                it.copy(
+                    directLines = testedDirect,
+                    permLines = testedPerm,
+                    isSyncing = false
+                )
+            }
+            showToast(if (synced.fromRemote) "已同步发布页最新线路" else "使用本地备用线路")
+        }
+    }
+
+    fun addCustomLine(name: String, rawUrl: String): Boolean {
+        if (!DramaMapper.isValidHttpUrl(rawUrl)) {
+            showToast("请输入 http:// 或 https:// 开头地址")
+            return false
+        }
+        val cleanUrl = DramaMapper.normalizeBaseUrl(rawUrl)
+        val newLine = ServerLine(
+            id = "custom-${System.currentTimeMillis()}",
+            name = name.trim().ifBlank { "自定义片源" },
+            url = cleanUrl,
+            category = "custom",
+            tag = "自建",
+            isOfficial = false
+        )
+        val updated = listOf(newLine) + _lineSelectorState.value.customLines
+        _lineSelectorState.update { it.copy(customLines = updated) }
         viewModelScope.launch {
-            _hotSearchWords.value = container.catalogRepository.fetchHotSearchKeywords(baseUrl)
+            container.settingsStore.saveCustomLines(updated)
+        }
+        return true
+    }
+
+    fun removeCustomLine(lineId: String) {
+        val updated = _lineSelectorState.value.customLines.filterNot { it.id == lineId }
+        _lineSelectorState.update { it.copy(customLines = updated) }
+        viewModelScope.launch {
+            container.settingsStore.saveCustomLines(updated)
+        }
+    }
+
+    private fun loadHotKeywords(baseUrl: String) {
+        hotKeywordsJob?.cancel()
+        hotKeywordsJob = viewModelScope.launch {
+            _hotSearchWords.value = suspendRunCatching {
+                container.catalogRepository.fetchHotSearchKeywords(baseUrl)
+            }.getOrDefault(emptyList())
         }
     }
 
     fun mergeDramasIntoStore(dramas: List<Drama>) {
         if (dramas.isEmpty()) return
         val base = settings.value.apiBaseUrl
-        val current = _dramasById.value.toMutableMap()
-        for (incoming in dramas) {
-            val detailLoaded = loadedDetailKeys.contains("$base::${incoming.id}")
-            val existing = current[incoming.id]
-            current[incoming.id] = if (existing == null) {
-                incoming
-            } else {
-                val keepExistingEpisodes = detailLoaded ||
-                    (existing.episodes.size > incoming.episodes.size && existing.episodes.size > 1)
-                val poster = if (detailLoaded) existing.posterUrl.ifBlank { incoming.posterUrl }
-                else incoming.posterUrl.ifBlank { existing.posterUrl }
-                existing.copy(
-                    title = incoming.title.ifBlank { existing.title },
-                    tagline = incoming.tagline.ifBlank { existing.tagline },
-                    category = incoming.category,
-                    genres = incoming.genres.ifEmpty { existing.genres },
-                    posterUrl = poster,
-                    heroUrl = poster,
-                    status = incoming.status,
-                    totalEpisodes = if (keepExistingEpisodes) maxOf(existing.totalEpisodes, incoming.totalEpisodes)
-                    else incoming.totalEpisodes,
-                    updatedEpisodes = if (keepExistingEpisodes) maxOf(existing.updatedEpisodes, incoming.updatedEpisodes)
-                    else incoming.updatedEpisodes,
-                    heatScore = incoming.heatScore ?: existing.heatScore,
-                    playCountLabel = incoming.playCountLabel ?: existing.playCountLabel,
-                    rating = incoming.rating ?: existing.rating,
-                    synopsis = if (detailLoaded && existing.synopsis.isNotBlank()) existing.synopsis
-                    else incoming.synopsis.ifBlank { existing.synopsis },
-                    episodes = if (keepExistingEpisodes) existing.episodes else incoming.episodes,
-                    detailLoaded = detailLoaded || incoming.detailLoaded
-                )
+        _dramasById.update { existingMap ->
+            val current = existingMap.toMutableMap()
+            for (incoming in dramas) {
+                val detailLoaded = loadedDetailKeys.contains("$base::${incoming.id}")
+                val existing = current[incoming.id]
+                current[incoming.id] = if (existing == null) {
+                    incoming
+                } else {
+                    val keepExistingEpisodes = detailLoaded ||
+                        (existing.episodes.size > incoming.episodes.size && existing.episodes.size > 1)
+                    val poster = if (detailLoaded) existing.posterUrl.ifBlank { incoming.posterUrl }
+                    else incoming.posterUrl.ifBlank { existing.posterUrl }
+                    existing.copy(
+                        title = incoming.title.ifBlank { existing.title },
+                        tagline = incoming.tagline.ifBlank { existing.tagline },
+                        category = incoming.category,
+                        genres = incoming.genres.ifEmpty { existing.genres },
+                        posterUrl = poster,
+                        heroUrl = poster,
+                        status = incoming.status,
+                        totalEpisodes = if (keepExistingEpisodes) maxOf(existing.totalEpisodes, incoming.totalEpisodes)
+                        else incoming.totalEpisodes,
+                        updatedEpisodes = if (keepExistingEpisodes) maxOf(existing.updatedEpisodes, incoming.updatedEpisodes)
+                        else incoming.updatedEpisodes,
+                        heatScore = incoming.heatScore ?: existing.heatScore,
+                        playCountLabel = incoming.playCountLabel ?: existing.playCountLabel,
+                        rating = incoming.rating ?: existing.rating,
+                        synopsis = if (detailLoaded && existing.synopsis.isNotBlank()) existing.synopsis
+                        else incoming.synopsis.ifBlank { existing.synopsis },
+                        episodes = if (keepExistingEpisodes) existing.episodes else incoming.episodes,
+                        detailLoaded = detailLoaded || incoming.detailLoaded
+                    )
+                }
             }
+            current
         }
-        _dramasById.value = current
         viewModelScope.launch {
             container.libraryRepository.refreshFollowedSnapshots(dramas)
         }
@@ -291,18 +776,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             try {
-                val detail = container.catalogRepository.fetchDramaDetail(base, dramaId)
+                val detail = suspendRunCatching {
+                    container.catalogRepository.fetchDramaDetail(base, dramaId)
+                }.getOrNull()
                 if (detail != null && settings.value.apiBaseUrl == base) {
                     loadedDetailKeys.add(key)
                     mergeDramasIntoStore(listOf(detail))
-                    // Update active theater queue if playing this drama
-                    _theaterSession.value?.let { session ->
-                        val updatedDrama = _dramasById.value[dramaId]
-                        if (updatedDrama != null) {
-                            _theaterSession.value = session.copy(
-                                queue = session.queue.map { if (it.id == dramaId) updatedDrama else it }
-                            )
-                        }
+                    _theaterSession.update { session ->
+                        if (session == null) return@update null
+                        val updatedDrama = _dramasById.value[dramaId] ?: return@update session
+                        session.copy(
+                            queue = session.queue.map { if (it.id == dramaId) updatedDrama else it }
+                        )
                     }
                 }
             } finally {
@@ -335,14 +820,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateActiveTheaterPosition(dramaId: String, episodeNumber: Int) {
-        _theaterSession.value?.let { current ->
-            _theaterSession.value = current.copy(
+        _theaterSession.update { current ->
+            current?.copy(
                 activeDramaId = dramaId,
                 episodeNumber = episodeNumber,
                 resumeSeconds = 0.0
             )
-            ensureDramaDetail(dramaId)
         }
+        ensureDramaDetail(dramaId)
     }
 
     fun exitTheater() {
@@ -359,7 +844,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleFollowById(dramaId: String) {
         val target = _dramasById.value[dramaId]
             ?: followedEntities.value.firstOrNull { it.dramaId == dramaId }?.let {
-                container.libraryRepository.followedEntityToDrama(it)
+                DramaMapper.followedEntityToDrama(it)
             }
             ?: Drama(id = dramaId, title = "短剧 $dramaId")
         toggleFollow(target)

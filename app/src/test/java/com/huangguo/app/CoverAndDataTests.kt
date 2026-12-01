@@ -1,22 +1,32 @@
 package com.huangguo.app
 
 import com.huangguo.app.core.crypto.CoverCipher
+import com.huangguo.app.core.crypto.ImageDecryptInterceptor
+import com.huangguo.app.core.database.FollowedDramaEntity
+import com.huangguo.app.core.database.WatchHistoryEntity
+import com.huangguo.app.core.network.PublishLinesClient
+import com.huangguo.app.data.model.Drama
 import com.huangguo.app.data.model.DramaCategory
+import com.huangguo.app.data.model.HuangguoVideoItem
 import com.huangguo.app.data.model.OfficialCatalogDefaults
 import com.huangguo.app.data.model.RankingType
 import com.huangguo.app.data.parser.DramaMapper
 import com.huangguo.app.data.parser.HomeHtmlFallback
-import com.huangguo.app.data.repository.UpdateRepository
-import com.huangguo.app.core.database.FollowedDramaEntity
-import com.huangguo.app.core.database.WatchHistoryEntity
 import com.huangguo.app.data.repository.LibraryRepository
-import com.huangguo.app.data.model.Drama
+import com.huangguo.app.data.repository.UpdateRepository
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
+import java.net.Proxy
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -104,6 +114,76 @@ class CoverAndDataTests {
         assertNull(parsed.original[0].rating)
         assertNull(parsed.original[0].heatScore)
         assertEquals("${OfficialCatalogDefaults.DEFAULT_IMAGE_CDN}/cover/test.jpg", parsed.original[0].posterUrl)
+    }
+
+    @Test
+    fun `semver comparator handles prerelease ordering properly`() {
+        assertTrue(UpdateRepository.compareSemver("3.0.0-beta.1", "3.0.0") < 0)
+        assertTrue(UpdateRepository.compareSemver("3.0.0", "3.0.0-beta.1") > 0)
+        assertTrue(UpdateRepository.compareSemver("3.0.0-alpha.1", "3.0.0-beta.1") < 0)
+        assertTrue(UpdateRepository.compareSemver("3.0.0-rc.2", "3.0.0-rc.10") < 0)
+        assertEquals(0, UpdateRepository.compareSemver("3.0.0-beta.1", "v3.0.0-beta.1"))
+    }
+
+    @Test
+    fun `image decrypt interceptor handles empty body without consumed-body crash and rejects html`() {
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setResponseCode(200).setBody(""))
+        server.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .addHeader("Content-Type", "application/octet-stream")
+                .setBody("\uFEFF  <!DOCTYPE html><html><body>Access Denied</body></html>")
+        )
+        server.start()
+        try {
+            val client = OkHttpClient.Builder()
+                .proxy(Proxy.NO_PROXY)
+                .addInterceptor(ImageDecryptInterceptor())
+                .build()
+
+            client.newCall(Request.Builder().url(server.url("/empty.jpg")).build()).execute().use { resp ->
+                assertEquals(200, resp.code)
+                assertEquals(0, resp.body?.bytes()?.size)
+            }
+
+            assertThrows(IOException::class.java) {
+                client.newCall(Request.Builder().url(server.url("/blocked.jpg")).build()).execute().close()
+            }
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `drama mapper generates deterministic non-blank fallback id when source ids are missing`() {
+        val raw = HuangguoVideoItem(
+            title = "无ID测试剧",
+            totalEpisodes = 12
+        )
+        val first = DramaMapper.transformVideoItem(raw)
+        val second = DramaMapper.transformVideoItem(raw)
+        assertTrue(first.id.isNotBlank())
+        assertEquals(first.id, second.id)
+    }
+
+    @Test
+    fun `publish script parser supports const let var and trailing commas`() {
+        val script = """
+            let SPEED_LINES = [
+              { name: '极速一', url: 'https://fast1.example.com/', },
+            ];
+            const PERMANENT_DOMAINS = [
+              { name: '主站一', url: 'https://main1.example.com' },
+            ];
+        """.trimIndent()
+        val client = PublishLinesClient(OkHttpClient.Builder().proxy(Proxy.NO_PROXY).build())
+        val parsed = client.parsePublishScript(script)
+        assertFalse(parsed == null)
+        assertEquals(1, parsed!!.first.size)
+        assertEquals("https://fast1.example.com", parsed.first[0].url)
+        assertEquals(1, parsed.second.size)
+        assertEquals("https://main1.example.com", parsed.second[0].url)
     }
 
     @Test

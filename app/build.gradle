@@ -54,6 +54,12 @@ android {
     }
 
     signingConfigs {
+        debugConfig {
+            storeFile file("${rootDir}/debug.keystore")
+            storePassword "android"
+            keyAlias "androiddebugkey"
+            keyPassword "android"
+        }
         if (hasReleaseSigning) {
             release {
                 storeFile resolvedStoreFile
@@ -69,6 +75,7 @@ android {
     buildTypes {
         debug {
             minifyEnabled = false
+            signingConfig signingConfigs.debugConfig
         }
         release {
             minifyEnabled = true

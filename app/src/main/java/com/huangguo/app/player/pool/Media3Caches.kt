@@ -65,6 +65,10 @@ object Media3Caches {
     fun episodeCacheKey(dramaId: String, episodeNumber: Int): String =
         "hg_ep_${dramaId}_$episodeNumber"
 
+    fun isHlsStream(streamUrl: String): Boolean =
+        streamUrl.contains(".m3u8", ignoreCase = true) ||
+            streamUrl.contains("hls", ignoreCase = true)
+
     fun buildHttpDataSourceFactory(
         okHttpClient: OkHttpClient,
         headers: Map<String, String>
@@ -74,6 +78,21 @@ object Media3Caches {
                 setDefaultRequestProperties(headers)
             }
         }
+
+    /**
+     * Writable factory targeting only the temporary 120MB LRU cache (used for pre-warming).
+     */
+    fun buildTempCacheDataSourceFactory(
+        context: Context,
+        okHttpClient: OkHttpClient,
+        headers: Map<String, String>
+    ): CacheDataSource.Factory {
+        val httpFactory = buildHttpDataSourceFactory(okHttpClient, headers)
+        return CacheDataSource.Factory()
+            .setCache(getStreamTempCache(context))
+            .setUpstreamDataSourceFactory(httpFactory)
+            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+    }
 
     /**
      * Read chain:
@@ -90,10 +109,7 @@ object Media3Caches {
         val httpFactory = buildHttpDataSourceFactory(okHttpClient, headers)
         if (bypassCache) return httpFactory
 
-        val tempStreamFactory = CacheDataSource.Factory()
-            .setCache(getStreamTempCache(context))
-            .setUpstreamDataSourceFactory(httpFactory)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+        val tempStreamFactory = buildTempCacheDataSourceFactory(context, okHttpClient, headers)
 
         return CacheDataSource.Factory()
             .setCache(getOfflineCache(context))
@@ -111,14 +127,14 @@ object Media3Caches {
         bypassCache: Boolean = false
     ): MediaSource {
         val dsFactory = buildPlaybackDataSourceFactory(context, okHttpClient, headers, bypassCache)
-        val mediaItem = MediaItem.Builder()
-            .setUri(Uri.parse(streamUrl))
-            .setCustomCacheKey(customCacheKey)
-            .build()
+        val hls = isHlsStream(streamUrl)
+        val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
+        if (!hls) {
+            mediaItemBuilder.setCustomCacheKey(customCacheKey)
+        }
+        val mediaItem = mediaItemBuilder.build()
 
-        return if (streamUrl.contains(".m3u8", ignoreCase = true) ||
-            streamUrl.contains("hls", ignoreCase = true)
-        ) {
+        return if (hls) {
             HlsMediaSource.Factory(dsFactory)
                 .setAllowChunklessPreparation(true)
                 .createMediaSource(mediaItem)

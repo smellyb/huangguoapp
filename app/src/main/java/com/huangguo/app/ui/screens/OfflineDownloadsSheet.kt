@@ -45,14 +45,19 @@ import androidx.compose.ui.unit.dp
 import com.huangguo.app.core.database.DownloadEpisodeEntity
 import com.huangguo.app.data.model.DownloadStatus
 import com.huangguo.app.data.model.Drama
-import com.huangguo.app.data.model.Episode
+import com.huangguo.app.data.parser.DramaMapper
 import com.huangguo.app.ui.components.DramaCoverImage
 import com.huangguo.app.ui.theme.tabular
+import java.util.Locale
 
 private fun formatBytes(bytes: Long): String {
     if (bytes <= 0L) return "0 MB"
     val mb = bytes / (1024.0 * 1024.0)
-    return if (mb >= 1024.0) "${"%.2f".format(mb / 1024.0)} GB" else "${"%.1f".format(mb)} MB"
+    return if (mb >= 1024.0) {
+        "${String.format(Locale.US, "%.2f", mb / 1024.0)} GB"
+    } else {
+        "${String.format(Locale.US, "%.1f", mb)} MB"
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -132,17 +137,7 @@ fun OfflineDownloadsSheet(
                 ) {
                     items(downloads, key = { it.id }) { item ->
                         val status = DownloadStatus.fromValue(item.status)
-                        val drama = dramasById[item.dramaId] ?: Drama(
-                            id = item.dramaId,
-                            title = item.dramaTitle,
-                            posterUrl = item.dramaPosterUrl,
-                            heroUrl = item.dramaPosterUrl,
-                            totalEpisodes = maxOf(item.episodeNumber, 1),
-                            updatedEpisodes = maxOf(item.episodeNumber, 1),
-                            episodes = (1..maxOf(item.episodeNumber, 1)).map {
-                                Episode(it, "第 $it 集", 90, item.dramaPosterUrl.ifEmpty { null })
-                            }
-                        )
+                        val drama = dramasById[item.dramaId] ?: DramaMapper.downloadEntityToDrama(item)
 
                         Surface(
                             onClick = {

@@ -26,7 +26,13 @@ object DownloadEngine {
     const val FOREGROUND_NOTIFICATION_ID = 3001
     const val STOP_REASON_USER_PAUSED = 1
 
+    private const val MAX_URL_HEADER_ENTRIES = 32
     private val hostHeaders = ConcurrentHashMap<String, Map<String, String>>()
+    private val urlHeadersLock = Any()
+    private val urlHeaders = object : LinkedHashMap<String, Map<String, String>>(MAX_URL_HEADER_ENTRIES, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?): Boolean =
+            size > MAX_URL_HEADER_ENTRIES
+    }
     @Volatile
     private var downloadManager: DownloadManager? = null
     @Volatile
@@ -38,15 +44,20 @@ object DownloadEngine {
         if (host.isNotBlank()) {
             hostHeaders[host] = headers
         }
-        hostHeaders[streamUrl] = headers
+        synchronized(urlHeadersLock) {
+            urlHeaders[streamUrl] = headers
+        }
+    }
+
+    private fun lookupHeaders(fullUrl: String, host: String): Map<String, String>? {
+        val exact = synchronized(urlHeadersLock) { urlHeaders[fullUrl] }
+        return exact ?: hostHeaders[host]
     }
 
     private fun buildDownloadOkHttpClient(baseClient: OkHttpClient): OkHttpClient {
         val headerInterceptor = Interceptor { chain ->
             val req = chain.request()
-            val fullUrl = req.url.toString()
-            val host = req.url.host
-            val extra = hostHeaders[fullUrl] ?: hostHeaders[host]
+            val extra = lookupHeaders(req.url.toString(), req.url.host)
             if (extra.isNullOrEmpty()) {
                 chain.proceed(req)
             } else {

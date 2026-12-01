@@ -66,6 +66,8 @@ class UpdateRepository(
                     } else {
                         VersionCheckResult(ok = false, currentVersion = currentVersion, error = "版本号无效")
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
                 } catch (rawErr: Exception) {
                     VersionCheckResult(
                         ok = false,
@@ -79,6 +81,8 @@ class UpdateRepository(
                 currentVersion = currentVersion,
                 error = err.message
             )
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (e: Exception) {
             VersionCheckResult(
                 ok = false,
@@ -103,15 +107,48 @@ class UpdateRepository(
         }
 
         fun compareSemver(a: String, b: String): Int {
-            val pa = a.removePrefix("v").removePrefix("V").split(".").map { it.toIntOrNull() ?: 0 }
-            val pb = b.removePrefix("v").removePrefix("V").split(".").map { it.toIntOrNull() ?: 0 }
+            val normA = a.trim().removePrefix("v").removePrefix("V").substringBefore("+")
+            val normB = b.trim().removePrefix("v").removePrefix("V").substringBefore("+")
+            val coreA = normA.substringBefore("-")
+            val coreB = normB.substringBefore("-")
+            val preA = normA.substringAfter("-", "")
+            val preB = normB.substringAfter("-", "")
+
+            val pa = coreA.split(".").map { it.toIntOrNull() ?: 0 }
+            val pb = coreB.split(".").map { it.toIntOrNull() ?: 0 }
             val len = maxOf(pa.size, pb.size)
             for (i in 0 until len) {
                 val na = pa.getOrElse(i) { 0 }
                 val nb = pb.getOrElse(i) { 0 }
                 if (na != nb) return na.compareTo(nb)
             }
-            return 0
+            // SemVer 2.0: a release version has higher precedence than a pre-release version
+            return when {
+                preA.isEmpty() && preB.isEmpty() -> 0
+                preA.isEmpty() -> 1
+                preB.isEmpty() -> -1
+                else -> comparePrerelease(preA, preB)
+            }
+        }
+
+        private fun comparePrerelease(preA: String, preB: String): Int {
+            val partsA = preA.split(".")
+            val partsB = preB.split(".")
+            val len = minOf(partsA.size, partsB.size)
+            for (i in 0 until len) {
+                val segA = partsA[i]
+                val segB = partsB[i]
+                if (segA == segB) continue
+                val numA = segA.toIntOrNull()
+                val numB = segB.toIntOrNull()
+                return when {
+                    numA != null && numB != null -> numA.compareTo(numB)
+                    numA != null -> -1 // Numeric identifiers always have lower precedence than non-numeric
+                    numB != null -> 1
+                    else -> segA.compareTo(segB)
+                }
+            }
+            return partsA.size.compareTo(partsB.size)
         }
     }
 }

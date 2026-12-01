@@ -1,8 +1,12 @@
 package com.huangguo.app.core.network
 
+import com.huangguo.app.core.util.awaitResponse
 import com.huangguo.app.data.model.EnvelopeResponse
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
@@ -62,41 +66,60 @@ class ApiClient(
         headers: Map<String, String> = emptyMap(),
         cacheKey: String = "GET::$url"
     ): String {
-        val now = System.currentTimeMillis()
-        if (!forceRefresh && ttlMs > 0) {
-            cache[cacheKey]?.let { entry ->
-                if (entry.expiresAtMs > now) return entry.value
-                cache.remove(cacheKey, entry)
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val now = System.currentTimeMillis()
+            if (!forceRefresh && ttlMs > 0) {
+                cache[cacheKey]?.let { entry ->
+                    if (entry.expiresAtMs > now) return entry.value
+                    cache.remove(cacheKey, entry)
+                }
+            } else if (forceRefresh) {
+                cache.remove(cacheKey)
+                val result = executeRaw("GET", url, null, headers)
+                if (ttlMs > 0) {
+                    pruneIfNeeded()
+                    cache[cacheKey] = CacheEntry(result, System.currentTimeMillis() + ttlMs)
+                }
+                return result
             }
-        } else if (forceRefresh) {
-            cache.remove(cacheKey)
-        }
 
-        if (!forceRefresh) {
-            inFlight[cacheKey]?.let { existing ->
-                return existing.await()
+            val existing = inFlight[cacheKey]
+            if (existing != null) {
+                try {
+                    return existing.await()
+                } catch (ce: CancellationException) {
+                    // Only rethrow if THIS caller was cancelled; if the owner cancelled, retry!
+                    currentCoroutineContext().ensureActive()
+                    continue
+                }
             }
-        }
 
-        val deferred = CompletableDeferred<String>()
-        val raced = inFlight.putIfAbsent(cacheKey, deferred)
-        if (!forceRefresh && raced != null) {
-            return raced.await()
-        }
-
-        return try {
-            val result = executeRaw("GET", url, null, headers)
-            if (ttlMs > 0) {
-                pruneIfNeeded()
-                cache[cacheKey] = CacheEntry(result, System.currentTimeMillis() + ttlMs)
+            val deferred = CompletableDeferred<String>()
+            val raced = inFlight.putIfAbsent(cacheKey, deferred)
+            if (raced != null) {
+                try {
+                    return raced.await()
+                } catch (ce: CancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    continue
+                }
             }
-            deferred.complete(result)
-            result
-        } catch (t: Throwable) {
-            deferred.completeExceptionally(t)
-            throw t
-        } finally {
-            inFlight.remove(cacheKey, deferred)
+
+            return try {
+                val result = executeRaw("GET", url, null, headers)
+                if (ttlMs > 0) {
+                    pruneIfNeeded()
+                    cache[cacheKey] = CacheEntry(result, System.currentTimeMillis() + ttlMs)
+                }
+                deferred.complete(result)
+                result
+            } catch (t: Throwable) {
+                deferred.completeExceptionally(t)
+                throw t
+            } finally {
+                inFlight.remove(cacheKey, deferred)
+            }
         }
     }
 
@@ -152,7 +175,7 @@ class ApiClient(
         url: String,
         bodyJson: String?,
         headers: Map<String, String>
-    ): String = withContext(Dispatchers.IO) {
+    ): String {
         if (!url.startsWith("http://") && !url.startsWith("https://")) {
             throw ApiException(ApiErrorCode.INVALID_URL, "无效的网络请求地址: $url", url = url)
         }
@@ -160,24 +183,29 @@ class ApiClient(
         val builder = Request.Builder().url(url)
         headers.forEach { (k, v) -> builder.header(k, v) }
         if (method == "POST") {
-            builder.post((bodyJson ?: "").toRequestBody("application/json; charset=utf-8".toMediaType()))
+            builder.post((bodyJson ?: "").toRequestBody(JSON_MEDIA_TYPE))
         } else {
             builder.get()
         }
 
-        try {
-            okHttpClient.newCall(builder.build()).execute().use { response ->
-                val text = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw ApiException(
-                        ApiErrorCode.HTTP_ERROR,
-                        "HTTP ${response.code}",
-                        status = response.code,
-                        url = url
-                    )
+        return try {
+            val response = okHttpClient.newCall(builder.build()).awaitResponse()
+            withContext(Dispatchers.IO) {
+                response.use { res ->
+                    val text = res.body?.string().orEmpty()
+                    if (!res.isSuccessful) {
+                        throw ApiException(
+                            ApiErrorCode.HTTP_ERROR,
+                            "HTTP ${res.code}",
+                            status = res.code,
+                            url = url
+                        )
+                    }
+                    text
                 }
-                text
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: ApiException) {
             throw e
         } catch (e: SocketTimeoutException) {
@@ -208,5 +236,6 @@ class ApiClient(
 
     companion object {
         private const val MAX_CACHE_ENTRIES = 128
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 }

@@ -54,38 +54,45 @@ class LibraryRepository(
 
     suspend fun refreshFollowedSnapshots(dramas: List<Drama>) {
         if (dramas.isEmpty()) return
-        val updates = mutableListOf<FollowedDramaEntity>()
-        val historyUpdates = mutableListOf<WatchHistoryEntity>()
-        val now = System.currentTimeMillis()
+        val dramaById = dramas.associateBy { it.id }
+        val ids = dramaById.keys.toList()
+        if (ids.isEmpty()) return
 
-        for (drama in dramas) {
-            db.followedDramaDao().getById(drama.id)?.let { existing ->
-                updates += existing.copy(
-                    title = drama.title.ifBlank { existing.title },
-                    posterUrl = drama.posterUrl.ifBlank { existing.posterUrl },
-                    category = drama.category.displayName,
-                    genresJson = if (drama.genres.isNotEmpty()) {
-                        json.encodeToString(ListSerializer(String.serializer()), drama.genres)
-                    } else existing.genresJson,
-                    totalEpisodes = maxOf(existing.totalEpisodes, drama.totalEpisodes),
-                    updatedEpisodes = maxOf(existing.updatedEpisodes, drama.updatedEpisodes),
-                    status = drama.status,
-                    tagline = drama.tagline.ifBlank { existing.tagline },
-                    studio = drama.studio.ifBlank { existing.studio },
-                    synopsis = drama.synopsis.ifBlank { existing.synopsis },
-                    updatedAt = now
-                )
-            }
-            db.watchHistoryDao().getById(drama.id)?.let { hist ->
-                historyUpdates += hist.copy(
-                    title = drama.title.ifBlank { hist.title },
-                    posterUrl = drama.posterUrl.ifBlank { hist.posterUrl },
-                    category = drama.category.displayName,
-                    totalEpisodes = maxOf(hist.totalEpisodes, drama.totalEpisodes),
-                    updatedEpisodes = maxOf(hist.updatedEpisodes, drama.updatedEpisodes),
-                    status = drama.status
-                )
-            }
+        val existingFollowed = db.followedDramaDao().getByIds(ids)
+        val existingHistory = db.watchHistoryDao().getByIds(ids)
+        if (existingFollowed.isEmpty() && existingHistory.isEmpty()) return
+
+        val now = System.currentTimeMillis()
+        val updates = existingFollowed.mapNotNull { existing ->
+            val drama = dramaById[existing.dramaId] ?: return@mapNotNull null
+            val candidate = existing.copy(
+                title = drama.title.ifBlank { existing.title },
+                posterUrl = drama.posterUrl.ifBlank { existing.posterUrl },
+                category = drama.category.displayName,
+                genresJson = if (drama.genres.isNotEmpty()) {
+                    json.encodeToString(ListSerializer(String.serializer()), drama.genres)
+                } else existing.genresJson,
+                totalEpisodes = maxOf(existing.totalEpisodes, drama.totalEpisodes),
+                updatedEpisodes = maxOf(existing.updatedEpisodes, drama.updatedEpisodes),
+                status = drama.status,
+                tagline = drama.tagline.ifBlank { existing.tagline },
+                studio = drama.studio.ifBlank { existing.studio },
+                synopsis = drama.synopsis.ifBlank { existing.synopsis }
+            )
+            if (candidate != existing) candidate.copy(updatedAt = now) else null
+        }
+
+        val historyUpdates = existingHistory.mapNotNull { hist ->
+            val drama = dramaById[hist.dramaId] ?: return@mapNotNull null
+            val candidate = hist.copy(
+                title = drama.title.ifBlank { hist.title },
+                posterUrl = drama.posterUrl.ifBlank { hist.posterUrl },
+                category = drama.category.displayName,
+                totalEpisodes = maxOf(hist.totalEpisodes, drama.totalEpisodes),
+                updatedEpisodes = maxOf(hist.updatedEpisodes, drama.updatedEpisodes),
+                status = drama.status
+            )
+            if (candidate != hist) candidate else null
         }
 
         if (updates.isNotEmpty()) db.followedDramaDao().upsertAll(updates)
@@ -140,49 +147,11 @@ class LibraryRepository(
         }
     }
 
-    fun followedEntityToDrama(entity: FollowedDramaEntity): Drama {
-        val genres = runCatching {
-            json.decodeFromString(ListSerializer(String.serializer()), entity.genresJson)
-        }.getOrDefault(emptyList())
-        val epCount = maxOf(entity.totalEpisodes, entity.updatedEpisodes, 1)
-        return Drama(
-            id = entity.dramaId,
-            title = entity.title,
-            tagline = entity.tagline.ifBlank { genres.take(3).joinToString(" · ") },
-            category = DramaCategory.fromName(entity.category),
-            genres = genres,
-            posterUrl = entity.posterUrl,
-            heroUrl = entity.posterUrl,
-            status = entity.status,
-            totalEpisodes = epCount,
-            updatedEpisodes = maxOf(entity.updatedEpisodes, 1),
-            studio = entity.studio,
-            synopsis = entity.synopsis,
-            detailLoaded = false,
-            episodes = (1..epCount).map { Episode(it, "第 $it 集", 90, entity.posterUrl.ifEmpty { null }) }
-        )
-    }
+    fun followedEntityToDrama(entity: FollowedDramaEntity): Drama =
+        com.huangguo.app.data.parser.DramaMapper.followedEntityToDrama(entity, json)
 
-    fun historyEntityToDrama(entity: WatchHistoryEntity): Drama {
-        val genres = runCatching {
-            json.decodeFromString(ListSerializer(String.serializer()), entity.genresJson)
-        }.getOrDefault(emptyList())
-        val epCount = maxOf(entity.totalEpisodes, entity.updatedEpisodes, entity.episodeNumber, 1)
-        return Drama(
-            id = entity.dramaId,
-            title = entity.title.ifBlank { "短剧 ${entity.dramaId}" },
-            tagline = genres.take(3).joinToString(" · "),
-            category = DramaCategory.fromName(entity.category),
-            genres = genres,
-            posterUrl = entity.posterUrl,
-            heroUrl = entity.posterUrl,
-            status = entity.status,
-            totalEpisodes = epCount,
-            updatedEpisodes = maxOf(entity.updatedEpisodes, entity.episodeNumber, 1),
-            detailLoaded = false,
-            episodes = (1..epCount).map { Episode(it, "第 $it 集", 90, entity.posterUrl.ifEmpty { null }) }
-        )
-    }
+    fun historyEntityToDrama(entity: WatchHistoryEntity): Drama =
+        com.huangguo.app.data.parser.DramaMapper.historyEntityToDrama(entity, json)
 
     companion object {
         /**

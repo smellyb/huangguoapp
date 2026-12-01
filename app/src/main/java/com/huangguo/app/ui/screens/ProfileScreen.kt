@@ -79,7 +79,7 @@ import com.huangguo.app.data.model.Drama
 import com.huangguo.app.data.model.OfficialCatalogDefaults
 import com.huangguo.app.data.model.QualityPreference
 import com.huangguo.app.data.model.VersionCheckResult
-import com.huangguo.app.data.repository.LibraryRepository
+import com.huangguo.app.data.parser.DramaMapper
 import com.huangguo.app.ui.components.DramaCoverImage
 import com.huangguo.app.ui.theme.tabular
 import kotlinx.coroutines.launch
@@ -94,7 +94,6 @@ fun ProfileScreen(
     dramasById: Map<String, Drama>,
     versionChecking: Boolean,
     versionResult: VersionCheckResult?,
-    libraryRepository: LibraryRepository,
     onEnsureDetail: (String) -> Unit,
     onPlayDrama: (Drama, Int?, Double?) -> Unit,
     onRemoveHistory: (String) -> Unit,
@@ -244,7 +243,7 @@ fun ProfileScreen(
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         items(watchHistory, key = { it.dramaId }) { entry ->
                             val drama = dramasById[entry.dramaId]
-                                ?: libraryRepository.historyEntityToDrama(entry)
+                                ?: DramaMapper.historyEntityToDrama(entry)
                             val pct = (entry.progressSeconds / entry.durationSeconds.coerceAtLeast(1.0))
                                 .toFloat().coerceIn(0f, 1f)
                             Surface(

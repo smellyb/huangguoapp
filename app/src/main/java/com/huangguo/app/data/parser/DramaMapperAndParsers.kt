@@ -1,5 +1,8 @@
 package com.huangguo.app.data.parser
 
+import com.huangguo.app.core.database.DownloadEpisodeEntity
+import com.huangguo.app.core.database.FollowedDramaEntity
+import com.huangguo.app.core.database.WatchHistoryEntity
 import com.huangguo.app.data.model.Drama
 import com.huangguo.app.data.model.DramaCategory
 import com.huangguo.app.data.model.Episode
@@ -12,15 +15,19 @@ import com.huangguo.app.data.model.RankingType
 import com.huangguo.app.data.model.TagCatalogResult
 import com.huangguo.app.data.model.Topic
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import java.net.URI
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
 
 object DramaMapper {
+    private val defaultJson = Json { ignoreUnknownKeys = true; isLenient = true }
     val topicIdToSlugCache = ConcurrentHashMap<String, String>()
 
     private val tagNameToSlug = ConcurrentHashMap<String, String>()
@@ -31,7 +38,7 @@ object DramaMapper {
             cat.tags.forEach { t ->
                 if (t.name.isNotBlank() && t.slug.isNotBlank()) {
                     tagNameToSlug[t.name] = t.slug
-                    tagSlugToName[t.slug.lowercase()] = t.name
+                    tagSlugToName[t.slug.lowercase(Locale.US)] = t.name
                 }
             }
         }
@@ -46,11 +53,11 @@ object DramaMapper {
 
     fun getTagSlug(tag: String): String {
         val trimmed = tag.trim()
-        return tagNameToSlug[trimmed] ?: trimmed.lowercase()
+        return tagNameToSlug[trimmed] ?: trimmed.lowercase(Locale.US)
     }
 
     fun getTagNameBySlug(slug: String): String {
-        val trimmed = slug.trim().lowercase()
+        val trimmed = slug.trim().lowercase(Locale.US)
         return tagSlugToName[trimmed] ?: slug.trim()
     }
 
@@ -99,8 +106,8 @@ object DramaMapper {
     fun formatHeatLabel(heat: Double?): String? {
         if (heat == null || !heat.isFinite() || heat <= 0.0) return null
         return when {
-            heat >= 10_000_000.0 -> "${"%.1f".format(heat / 10_000_000.0)}千万热度"
-            heat >= 10_000.0 -> "${"%.1f".format(heat / 10_000.0)}万热度"
+            heat >= 10_000_000.0 -> "${String.format(Locale.US, "%.1f", heat / 10_000_000.0)}千万热度"
+            heat >= 10_000.0 -> "${String.format(Locale.US, "%.1f", heat / 10_000.0)}万热度"
             else -> "${Math.round(heat)}热度"
         }
     }
@@ -153,7 +160,11 @@ object DramaMapper {
     }
 
     fun transformVideoItem(item: HuangguoVideoItem): Drama {
-        val id = jsonElementAsString(item.id).ifEmpty { jsonElementAsString(item.videoId) }
+        val rawId = jsonElementAsString(item.id).trim().ifEmpty { jsonElementAsString(item.videoId).trim() }
+        val id = rawId.ifEmpty {
+            val fallbackSeed = "${item.title}|${item.cover.orEmpty()}|${item.createdAt.orEmpty()}"
+            "fallback-${abs(fallbackSeed.hashCode())}"
+        }
         val posterUrl = normalizeImageUrl(item.cover)
         val totalEpisodes = listOf(
             item.totalEpisodes ?: 0,
@@ -253,6 +264,65 @@ object DramaMapper {
         )
     }
 
+    fun followedEntityToDrama(entity: FollowedDramaEntity, json: Json = defaultJson): Drama {
+        val genres = runCatching {
+            json.decodeFromString(ListSerializer(String.serializer()), entity.genresJson)
+        }.getOrDefault(emptyList())
+        val epCount = maxOf(entity.totalEpisodes, entity.updatedEpisodes, 1)
+        return Drama(
+            id = entity.dramaId,
+            title = entity.title,
+            tagline = entity.tagline.ifBlank { genres.take(3).joinToString(" · ") },
+            category = DramaCategory.fromName(entity.category),
+            genres = genres,
+            posterUrl = entity.posterUrl,
+            heroUrl = entity.posterUrl,
+            status = entity.status,
+            totalEpisodes = epCount,
+            updatedEpisodes = maxOf(entity.updatedEpisodes, 1),
+            studio = entity.studio,
+            synopsis = entity.synopsis,
+            detailLoaded = false,
+            episodes = (1..epCount).map { Episode(it, "第 $it 集", 90, entity.posterUrl.ifEmpty { null }) }
+        )
+    }
+
+    fun historyEntityToDrama(entity: WatchHistoryEntity, json: Json = defaultJson): Drama {
+        val genres = runCatching {
+            json.decodeFromString(ListSerializer(String.serializer()), entity.genresJson)
+        }.getOrDefault(emptyList())
+        val epCount = maxOf(entity.totalEpisodes, entity.updatedEpisodes, entity.episodeNumber, 1)
+        return Drama(
+            id = entity.dramaId,
+            title = entity.title.ifBlank { "短剧 ${entity.dramaId}" },
+            tagline = genres.take(3).joinToString(" · "),
+            category = DramaCategory.fromName(entity.category),
+            genres = genres,
+            posterUrl = entity.posterUrl,
+            heroUrl = entity.posterUrl,
+            status = entity.status,
+            totalEpisodes = epCount,
+            updatedEpisodes = maxOf(entity.updatedEpisodes, entity.episodeNumber, 1),
+            detailLoaded = false,
+            episodes = (1..epCount).map { Episode(it, "第 $it 集", 90, entity.posterUrl.ifEmpty { null }) }
+        )
+    }
+
+    fun downloadEntityToDrama(entity: DownloadEpisodeEntity): Drama {
+        val epCount = maxOf(entity.episodeNumber, 1)
+        return Drama(
+            id = entity.dramaId,
+            title = entity.dramaTitle,
+            posterUrl = entity.dramaPosterUrl,
+            heroUrl = entity.dramaPosterUrl,
+            totalEpisodes = epCount,
+            updatedEpisodes = epCount,
+            episodes = (1..epCount).map {
+                Episode(it, "第 $it 集", 90, entity.dramaPosterUrl.ifEmpty { null })
+            }
+        )
+    }
+
     fun deriveRankings(dramas: List<Drama>, type: RankingType): List<Drama> = when (type) {
         RankingType.COMIC -> dramas.sortedWith(
             compareByDescending<Drama> { it.category == DramaCategory.MANJU }
@@ -275,6 +345,27 @@ object HomeHtmlFallback {
     private val h2Regex = Regex("""<h2>([^<]+)</h2>""")
     private val cardRegex = Regex("""<div class=["']hg-drama-card["'][\s\S]*?</div>\s*</div>\s*</div>""")
     private val topicRegex = Regex("""<a class=["']hg-topic-card["'][\s\S]*?</a>""")
+
+    private val trackItemIdRegex = Regex("""data-track-item-id=["']([^"']+)["']""")
+    private val videoHrefIdRegex = Regex("""href=["']/video/(\d+)/?["']""")
+    private val trackItemNameRegex = Regex("""data-track-item-name=["']([^"']+)["']""")
+    private val cardTitleLinkRegex = Regex("""class=["']hg-drama-card__title["'][^>]*><a[^>]*>([^<]+)</a>""")
+    private val imgAltRegex = Regex("""alt=["']([^"']+)["']""")
+    private val dataSrcRegex = Regex("""data-src=["']([^"']+)["']""")
+    private val srcRegex = Regex("""src=["']([^"']+)["']""")
+    private val cardScoreRegex = Regex("""class=["']hg-drama-card__score["']>([^<]+)</span>""")
+    private val cardEpisodeRegex = Regex("""class=["']hg-drama-card__episode["']>([^<]+)</span>""")
+    private val digitsRegex = Regex("""\d+""")
+    private val cardViewsRegex = Regex("""class=["']hg-drama-card__views["'][^>]*>([\s\S]*?)</span>""")
+    private val htmlTagStripRegex = Regex("""<[^>]+>""")
+    private val cardTagRegex = Regex("""<(?:span|a) class=["']hg-tag["'][^>]*>([^<]+)</(?:span|a)>""")
+
+    private val topicHrefSlugRegex = Regex("""href=["']/topics/([^"'/]+)/?["']""")
+    private val topicTitleRegex = Regex("""class=["']hg-topic-card__title["']>([^<]+)</h3>""")
+    private val topicMetaRegex = Regex("""class=["']hg-topic-card__meta["'][^>]*><span>([^<]+)</span>""")
+    private val topicDescRegex = Regex("""class=["']hg-topic-card__desc["']>([^<]+)</p>""")
+    private val tagTotalRegex = Regex("""全部[^·]+·\s*共\s*(\d+)\s*部""")
+    private val tagIntroRegex = Regex("""class="hg-channel-page__intro">([^<]+)</p>""")
 
     fun parseHomeSectionsFromHtml(html: String): HomeSections? {
         var original = emptyList<Drama>()
@@ -307,29 +398,29 @@ object HomeHtmlFallback {
         defaultCategory: DramaCategory = DramaCategory.DUANJU
     ): List<Drama> = cardRegex.findAll(htmlChunk).mapNotNull { m ->
         val card = m.value
-        val id = (Regex("""data-track-item-id=["']([^"']+)["']""").find(card)
-            ?: Regex("""href=["']/video/(\d+)/?["']""").find(card))
+        val id = (trackItemIdRegex.find(card) ?: videoHrefIdRegex.find(card))
             ?.groupValues?.get(1)?.trim().orEmpty()
-        val title = (Regex("""data-track-item-name=["']([^"']+)["']""").find(card)
-            ?: Regex("""class=["']hg-drama-card__title["'][^>]*><a[^>]*>([^<]+)</a>""").find(card)
-            ?: Regex("""alt=["']([^"']+)["']""").find(card))
+        val title = (trackItemNameRegex.find(card)
+            ?: cardTitleLinkRegex.find(card)
+            ?: imgAltRegex.find(card))
             ?.groupValues?.get(1)?.trim().orEmpty()
         if (id.isEmpty() || title.isEmpty()) return@mapNotNull null
 
-        val coverRaw = (Regex("""data-src=["']([^"']+)["']""").find(card)
-            ?: Regex("""src=["']([^"']+)["']""").find(card))
+        val coverRaw = (dataSrcRegex.find(card) ?: srcRegex.find(card))
             ?.groupValues?.get(1)
         val posterUrl = DramaMapper.normalizeImageUrl(coverRaw)
-        val rating = Regex("""class=["']hg-drama-card__score["']>([^<]+)</span>""").find(card)
+        val rating = cardScoreRegex.find(card)
             ?.groupValues?.get(1)?.replace("分", "")?.toDoubleOrNull()?.takeIf { it > 0.0 }
-        val epText = Regex("""class=["']hg-drama-card__episode["']>([^<]+)</span>""").find(card)
+        val epText = cardEpisodeRegex.find(card)
             ?.groupValues?.get(1)?.trim().orEmpty()
-        val totalEpisodes = Regex("""\d+""").find(epText)?.value?.toIntOrNull()?.coerceAtLeast(1) ?: 1
-        val views = Regex("""class=["']hg-drama-card__views["'][^>]*>([\s\S]*?)</span>""").find(card)
-            ?.groupValues?.get(1)?.replace(Regex("""<[^>]+>"""), "")?.trim()?.takeIf { it.isNotEmpty() }
+        val totalEpisodes = digitsRegex.find(epText)?.value?.toIntOrNull()?.coerceAtLeast(1) ?: 1
+        val views = cardViewsRegex.find(card)
+            ?.groupValues?.get(1)?.replace(htmlTagStripRegex, "")?.trim()?.takeIf { it.isNotEmpty() }
 
-        val tags = Regex("""<(?:span|a) class=["']hg-tag["'][^>]*>([^<]+)</(?:span|a)>""")
-            .findAll(card).map { it.groupValues[1].trim() }.filter { it.isNotEmpty() }.toList()
+        val tags = cardTagRegex.findAll(card)
+            .map { it.groupValues[1].trim() }
+            .filter { it.isNotEmpty() }
+            .toList()
         val isOriginal = card.contains("原创") || defaultCategory == DramaCategory.ORIGINAL
         val category = when {
             defaultCategory == DramaCategory.ORIGINAL -> DramaCategory.ORIGINAL
@@ -356,16 +447,16 @@ object HomeHtmlFallback {
             isNew = card.contains("新片"),
             episodes = (1..totalEpisodes).map { Episode(it, "第 $it 集", 90, posterUrl.ifEmpty { null }) }
         )
-    }.toList()
+    }.distinctBy { it.id }.toList()
 
     fun parseTopicsFromSection(htmlChunk: String): List<Topic> = topicRegex.findAll(htmlChunk).mapNotNull { m ->
         val tHtml = m.value
-        val slug = Regex("""href=["']/topics/([^"'/]+)/?["']""").find(tHtml)?.groupValues?.get(1)?.trim()
-        val title = Regex("""class=["']hg-topic-card__title["']>([^<]+)</h3>""").find(tHtml)?.groupValues?.get(1)?.trim()
+        val slug = topicHrefSlugRegex.find(tHtml)?.groupValues?.get(1)?.trim()
+        val title = topicTitleRegex.find(tHtml)?.groupValues?.get(1)?.trim()
             ?: return@mapNotNull null
-        val countText = Regex("""class=["']hg-topic-card__meta["'][^>]*><span>([^<]+)</span>""").find(tHtml)?.groupValues?.get(1)?.trim()
-        val desc = Regex("""class=["']hg-topic-card__desc["']>([^<]+)</p>""").find(tHtml)?.groupValues?.get(1)?.trim().orEmpty()
-        val cover = (Regex("""data-src=["']([^"']+)["']""").find(tHtml) ?: Regex("""src=["']([^"']+)["']""").find(tHtml))
+        val countText = topicMetaRegex.find(tHtml)?.groupValues?.get(1)?.trim()
+        val desc = topicDescRegex.find(tHtml)?.groupValues?.get(1)?.trim().orEmpty()
+        val cover = (dataSrcRegex.find(tHtml) ?: srcRegex.find(tHtml))
             ?.groupValues?.get(1)
         Topic(
             id = slug ?: title,
@@ -375,11 +466,11 @@ object HomeHtmlFallback {
             coverUrl = DramaMapper.normalizeImageUrl(cover),
             accentNote = countText ?: "精选专辑"
         )
-    }.toList()
+    }.distinctBy { it.id }.toList()
 
     fun parseTagPageFallback(html: String, tagName: String, slug: String): TagCatalogResult? {
-        val total = Regex("""全部[^·]+·\s*共\s*(\d+)\s*部""").find(html)?.groupValues?.get(1)?.toIntOrNull()
-        val intro = Regex("""class="hg-channel-page__intro">([^<]+)</p>""").find(html)?.groupValues?.get(1)?.trim()
+        val total = tagTotalRegex.find(html)?.groupValues?.get(1)?.toIntOrNull()
+        val intro = tagIntroRegex.find(html)?.groupValues?.get(1)?.trim()
         val dramas = parseCardsFromSection(html).map {
             it.copy(
                 genres = if (it.genres == listOf("都市")) listOf(tagName) else it.genres,

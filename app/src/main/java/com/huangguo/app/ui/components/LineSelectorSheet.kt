@@ -2,13 +2,11 @@ package com.huangguo.app.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -38,11 +36,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -50,46 +46,25 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.huangguo.app.core.datastore.AppSettings
-import com.huangguo.app.core.datastore.SettingsStore
-import com.huangguo.app.core.network.PublishLinesClient
-import com.huangguo.app.data.model.ServerLine
-import com.huangguo.app.data.parser.DramaMapper
+import com.huangguo.app.ui.state.LineSelectorUiState
 import com.huangguo.app.ui.theme.tabular
-import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LineSelectorSheet(
-    settings: AppSettings,
-    publishLinesClient: PublishLinesClient,
-    settingsStore: SettingsStore,
+    currentApiBaseUrl: String,
+    lineState: LineSelectorUiState,
+    onSyncPublishLines: () -> Unit,
+    onTestAndSelectFastest: () -> Unit,
+    onAddCustomLine: (name: String, rawUrl: String) -> Boolean,
+    onRemoveCustomLine: (lineId: String) -> Unit,
     onSelectLine: (url: String, label: String) -> Unit,
-    onNotify: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val scope = rememberCoroutineScope()
-
     var selectedTab by remember { mutableStateOf("direct") }
-    var directLines by remember(settings.syncedDirectLines) {
-        mutableStateOf(settings.syncedDirectLines.ifEmpty { PublishLinesClient.DEFAULT_SPEED_LINES })
-    }
-    var permLines by remember(settings.syncedPermLines) {
-        mutableStateOf(settings.syncedPermLines.ifEmpty { PublishLinesClient.DEFAULT_PERMANENT_DOMAINS })
-    }
-    var customLines by remember(settings.customLines) { mutableStateOf(settings.customLines) }
-    var isSyncing by remember { mutableStateOf(false) }
-    var isTestingAll by remember { mutableStateOf(false) }
     var customName by remember { mutableStateOf("") }
     var customUrl by remember { mutableStateOf("") }
-
-    LaunchedEffect(Unit) {
-        isTestingAll = true
-        directLines = publishLinesClient.testAllLines(directLines)
-        permLines = publishLinesClient.testAllLines(permLines)
-        isTestingAll = false
-    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -133,56 +108,27 @@ fun LineSelectorSheet(
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedButton(
-                    onClick = {
-                        if (isSyncing) return@OutlinedButton
-                        scope.launch {
-                            isSyncing = true
-                            val synced = publishLinesClient.syncFromPublishPage()
-                            directLines = publishLinesClient.testAllLines(synced.direct)
-                            permLines = publishLinesClient.testAllLines(synced.permanent)
-                            settingsStore.saveSyncedLines(directLines, permLines)
-                            isSyncing = false
-                            onNotify(if (synced.fromRemote) "已同步发布页最新线路" else "使用本地备用线路")
-                        }
-                    },
+                    onClick = onSyncPublishLines,
                     modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                    enabled = !isSyncing
+                    enabled = !lineState.isSyncing
                 ) {
-                    if (isSyncing) {
+                    if (lineState.isSyncing) {
                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     } else {
                         Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     }
                     Spacer(Modifier.size(6.dp))
-                    Text(if (isSyncing) "同步中..." else "同步发布页")
+                    Text(if (lineState.isSyncing) "同步中..." else "同步发布页")
                 }
 
                 Button(
-                    onClick = {
-                        if (isTestingAll) return@Button
-                        scope.launch {
-                            isTestingAll = true
-                            directLines = publishLinesClient.testAllLines(directLines)
-                            permLines = publishLinesClient.testAllLines(permLines)
-                            customLines = publishLinesClient.testAllLines(customLines)
-                            isTestingAll = false
-                            val fastest = (directLines + permLines + customLines)
-                                .filter { it.status == "online" && it.latencyMs != null }
-                                .minByOrNull { it.latencyMs!! }
-                            if (fastest != null) {
-                                onSelectLine(fastest.url, fastest.name)
-                                onDismiss()
-                            } else {
-                                onNotify("测速完成，暂无在线节点")
-                            }
-                        }
-                    },
+                    onClick = onTestAndSelectFastest,
                     modifier = Modifier.weight(1f).heightIn(min = 44.dp),
-                    enabled = !isTestingAll
+                    enabled = !lineState.isTestingAll
                 ) {
                     Icon(Icons.Rounded.Speed, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.size(6.dp))
-                    Text(if (isTestingAll) "测速中..." else "测速并选最优")
+                    Text(if (lineState.isTestingAll) "测速中..." else "测速并选最优")
                 }
             }
 
@@ -198,9 +144,9 @@ fun LineSelectorSheet(
             }
 
             val shownLines = when (selectedTab) {
-                "permanent" -> permLines
-                "custom" -> customLines
-                else -> directLines
+                "permanent" -> lineState.permLines
+                "custom" -> lineState.customLines
+                else -> lineState.directLines
             }
 
             LazyColumn(
@@ -233,25 +179,9 @@ fun LineSelectorSheet(
                                 )
                                 Button(
                                     onClick = {
-                                        if (!DramaMapper.isValidHttpUrl(customUrl)) {
-                                            onNotify("请输入 http:// 或 https:// 开头地址")
-                                            return@Button
-                                        }
-                                        val cleanUrl = DramaMapper.normalizeBaseUrl(customUrl)
-                                        val newLine = ServerLine(
-                                            id = "custom-${System.currentTimeMillis()}",
-                                            name = customName.trim().ifBlank { "自定义片源" },
-                                            url = cleanUrl,
-                                            category = "custom",
-                                            tag = "自建",
-                                            isOfficial = false
-                                        )
-                                        val updated = listOf(newLine) + customLines
-                                        customLines = updated
-                                        customName = ""
-                                        customUrl = ""
-                                        scope.launch {
-                                            settingsStore.saveCustomLines(updated)
+                                        if (onAddCustomLine(customName, customUrl)) {
+                                            customName = ""
+                                            customUrl = ""
                                         }
                                     },
                                     modifier = Modifier.heightIn(min = 52.dp)
@@ -264,7 +194,7 @@ fun LineSelectorSheet(
                 }
 
                 items(shownLines, key = { it.id }) { line ->
-                    val isSelected = line.url.trimEnd('/').equals(settings.apiBaseUrl.trimEnd('/'), ignoreCase = true)
+                    val isSelected = line.url.trimEnd('/').equals(currentApiBaseUrl.trimEnd('/'), ignoreCase = true)
                     Surface(
                         onClick = {
                             onSelectLine(line.url, line.name)
@@ -336,13 +266,7 @@ fun LineSelectorSheet(
                                     )
                                 }
                                 if (selectedTab == "custom") {
-                                    IconButton(
-                                        onClick = {
-                                            val updated = customLines.filterNot { it.id == line.id }
-                                            customLines = updated
-                                            scope.launch { settingsStore.saveCustomLines(updated) }
-                                        }
-                                    ) {
+                                    IconButton(onClick = { onRemoveCustomLine(line.id) }) {
                                         Icon(
                                             Icons.Rounded.DeleteOutline,
                                             contentDescription = "删除线路",

@@ -161,4 +161,114 @@ class Dx150EdgeCryptoTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun `session_expired triggers clean re-handshake without deadlock and succeeds`() = runTest {
+        val server = MockWebServer()
+        val serverKpg = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }
+        val serverPair = serverKpg.generateKeyPair()
+        val serverPubRaw = Dx150EdgeCrypto.encodeUncompressedP256Point((serverPair.public as ECPublicKey).w)
+        val salt = ByteArray(16) { (it + 5).toByte() }
+        val serverTime = 1_760_000_000L
+        val kid = "kid-retry-1"
+        val site = "huangguoai.com"
+
+        var handshakeCount = 0
+        var callCount = 0
+        var activeSid = ""
+        var activeInfo = ""
+        var reqKeyBytes: ByteArray? = null
+        var resKeyBytes: ByteArray? = null
+
+        server.start()
+        try {
+            val baseUrl = server.url("").toString().trimEnd('/')
+            val crypto = Dx150EdgeCrypto(
+                okHttpClient = OkHttpClient.Builder().proxy(java.net.Proxy.NO_PROXY).build(),
+                json = Json { ignoreUnknownKeys = true; isLenient = true },
+                clockSeconds = { serverTime }
+            )
+
+            server.dispatcher = object : okhttp3.mockwebserver.Dispatcher() {
+                override fun dispatch(request: okhttp3.mockwebserver.RecordedRequest): MockResponse {
+                    val obj = JSONObject(request.body.readUtf8())
+                    return if (obj.optString("type") == "hello") {
+                        handshakeCount += 1
+                        activeSid = "sid-retry-$handshakeCount"
+                        activeInfo = listOf("dx150-edge-v1", "playback", site, kid, activeSid).joinToString("\n")
+                        val clientPubRaw = Dx150EdgeCrypto.decode64Url(obj.getString("client_pub"))
+                        val clientPoint = Dx150EdgeCrypto.decodeUncompressedP256Point(clientPubRaw)
+                        val params = (serverPair.public as ECPublicKey).params
+                        val clientPubKey = KeyFactory.getInstance("EC")
+                            .generatePublic(ECPublicKeySpec(clientPoint, params))
+                        val agreement = KeyAgreement.getInstance("ECDH").apply {
+                            init(serverPair.private)
+                            doPhase(clientPubKey, true)
+                        }
+                        val shared = agreement.generateSecret()
+                        val prk = Dx150EdgeCrypto.hkdfExtract(salt, shared)
+                        reqKeyBytes = Dx150EdgeCrypto.hkdfExpand(prk, "$activeInfo\nreq".toByteArray(), 32)
+                        resKeyBytes = Dx150EdgeCrypto.hkdfExpand(prk, "$activeInfo\nres".toByteArray(), 32)
+
+                        val helloJson = JSONObject()
+                            .put("v", 1)
+                            .put("type", "hello")
+                            .put("kid", kid)
+                            .put("sid", activeSid)
+                            .put("site", site)
+                            .put("server_pub", Dx150EdgeCrypto.encode64Url(serverPubRaw))
+                            .put("salt", Dx150EdgeCrypto.encode64Url(salt))
+                            .put("server_time", serverTime)
+                            .put("expires_at", serverTime + 300)
+                            .toString()
+                        MockResponse().setResponseCode(200).setBody(helloJson)
+                    } else {
+                        callCount += 1
+                        if (callCount == 1) {
+                            return MockResponse().setResponseCode(401).setBody("""{"error":"session_expired"}""")
+                        }
+                        val seq = obj.getInt("seq")
+                        val ts = obj.getLong("ts")
+                        val nonce = Dx150EdgeCrypto.buildNonce(seq)
+
+                        val dec = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                            init(Cipher.DECRYPT_MODE, SecretKeySpec(reqKeyBytes!!, "AES"), GCMParameterSpec(128, nonce))
+                            updateAAD("$activeInfo\nreq\n$seq\n$ts".toByteArray())
+                        }
+                        dec.doFinal(Dx150EdgeCrypto.decode64Url(obj.getString("ciphertext")))
+
+                        val playbackBody = """{"status":1,"data":{"streams":{"main":"https://cdn.example.com/recovered.m3u8"}}}"""
+                        val innerResp = JSONObject()
+                            .put("status", 200)
+                            .put("body", Base64.getEncoder().encodeToString(playbackBody.toByteArray()))
+                            .toString()
+                        val enc = Cipher.getInstance("AES/GCM/NoPadding").apply {
+                            init(Cipher.ENCRYPT_MODE, SecretKeySpec(resKeyBytes!!, "AES"), GCMParameterSpec(128, nonce))
+                            updateAAD("$activeInfo\nres\n$seq\n$ts".toByteArray())
+                        }
+                        val resJson = JSONObject()
+                            .put("v", 1)
+                            .put("type", "result")
+                            .put("kid", kid)
+                            .put("sid", activeSid)
+                            .put("seq", seq)
+                            .put("ts", ts)
+                            .put("ciphertext", Dx150EdgeCrypto.encode64Url(enc.doFinal(innerResp.toByteArray())))
+                            .toString()
+                        MockResponse().setResponseCode(200).setBody(resJson)
+                    }
+                }
+            }
+
+            val ticket = crypto.resolveEncryptedPlayback(baseUrl, "42", 3)
+            assertNotNull(ticket)
+            assertEquals("https://cdn.example.com/recovered.m3u8", ticket!!.streamUrl)
+            assertEquals(2, handshakeCount)
+            assertEquals(2, callCount)
+        } finally {
+            server.shutdown()
+        }
+    }
 }

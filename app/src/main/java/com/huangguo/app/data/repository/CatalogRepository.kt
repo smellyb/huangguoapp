@@ -2,6 +2,7 @@ package com.huangguo.app.data.repository
 
 import android.content.Context
 import com.huangguo.app.core.network.ApiClient
+import com.huangguo.app.core.util.suspendRunCatching
 import com.huangguo.app.data.model.ApiTestResult
 import com.huangguo.app.data.model.ChannelDramasResult
 import com.huangguo.app.data.model.Drama
@@ -23,19 +24,31 @@ import com.huangguo.app.data.model.TopicsListPayload
 import com.huangguo.app.data.model.VideosListPayload
 import com.huangguo.app.data.parser.DramaMapper
 import com.huangguo.app.data.parser.HomeHtmlFallback
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withContext
 import java.net.URLEncoder
 
 class CatalogRepository(
     private val context: Context,
     private val apiClient: ApiClient
 ) {
-    private val bundledTagCategories: List<OfficialTagCategory> by lazy {
-        val raw = runCatching {
-            context.assets.open("official_tags.json").bufferedReader().use { it.readText() }
-        }.getOrDefault("[]")
-        DramaMapper.parseOfficialTagsJson(raw, apiClient.json)
+    @Volatile
+    private var cachedBundledTags: List<OfficialTagCategory>? = null
+
+    private suspend fun getBundledTagCategories(): List<OfficialTagCategory> {
+        cachedBundledTags?.let { return it }
+        return withContext(Dispatchers.IO) {
+            cachedBundledTags?.let { return@withContext it }
+            val raw = runCatching {
+                context.assets.open("official_tags.json").bufferedReader().use { it.readText() }
+            }.getOrDefault("[]")
+            DramaMapper.parseOfficialTagsJson(raw, apiClient.json).also {
+                cachedBundledTags = it
+            }
+        }
     }
 
     suspend fun loadHomeSections(
@@ -44,7 +57,7 @@ class CatalogRepository(
     ): HomeSections = coroutineScope {
         val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
         val homeDef = async {
-            runCatching {
+            suspendRunCatching {
                 apiClient.getEnvelope(
                     url = "$base/api/home",
                     dataSerializer = HomePayload.serializer(),
@@ -54,7 +67,7 @@ class CatalogRepository(
             }.getOrNull()
         }
         val origDef = async {
-            runCatching {
+            suspendRunCatching {
                 apiClient.getEnvelope(
                     url = "$base/api/videos?is_original=1&page=1&size=6&sort=new",
                     dataSerializer = VideosListPayload.serializer(),
@@ -64,7 +77,7 @@ class CatalogRepository(
             }.getOrNull()
         }
         val hotDef = async {
-            runCatching {
+            suspendRunCatching {
                 fetchRankings(base, RankingType.HOT, page = 1, size = 8, forceRefresh = forceRefresh)
             }.getOrDefault(emptyList())
         }
@@ -73,10 +86,10 @@ class CatalogRepository(
         val origPayload = origDef.await()
         val hotList = hotDef.await()
 
-        val featured = homePayload?.featured.orEmpty().map { DramaMapper.transformVideoItem(it) }
-        val latest = homePayload?.latest.orEmpty().map { DramaMapper.transformVideoItem(it) }
-        val original = origPayload?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }
-        val topics = homePayload?.topicRec.orEmpty().mapIndexed { i, t -> DramaMapper.transformTopicItem(t, i) }
+        val featured = homePayload?.featured.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
+        val latest = homePayload?.latest.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
+        val original = origPayload?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
+        val topics = homePayload?.topicRec.orEmpty().mapIndexed { i, t -> DramaMapper.transformTopicItem(t, i) }.distinctBy { it.id }
 
         if (original.isNotEmpty() || featured.isNotEmpty() || latest.isNotEmpty() || hotList.isNotEmpty()) {
             return@coroutineScope HomeSections(
@@ -89,7 +102,7 @@ class CatalogRepository(
         }
 
         // Secondary fallback: HTML parsing for HTML-only mirrors
-        val htmlFallback = runCatching {
+        val htmlFallback = suspendRunCatching {
             val html = apiClient.getText("$base/", ttlMs = CATALOG_TTL_MS, forceRefresh = forceRefresh)
             HomeHtmlFallback.parseHomeSectionsFromHtml(html)
         }.getOrNull()
@@ -153,7 +166,7 @@ class CatalogRepository(
             ttlMs = DETAIL_TTL_MS,
             forceRefresh = forceRefresh
         )
-        val items = data?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }
+        val items = data?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
         val total = data?.pagination?.total ?: items.size
         return ChannelDramasResult(
             dramas = items,
@@ -165,7 +178,7 @@ class CatalogRepository(
 
     suspend fun fetchTopics(baseUrl: String, forceRefresh: Boolean = false): List<Topic> {
         val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
-        val data = runCatching {
+        val data = suspendRunCatching {
             apiClient.getEnvelope(
                 url = "$base/api/topics",
                 dataSerializer = TopicsListPayload.serializer(),
@@ -173,7 +186,9 @@ class CatalogRepository(
                 forceRefresh = forceRefresh
             )
         }.getOrNull()
-        return data?.items.orEmpty().mapIndexed { idx, item -> DramaMapper.transformTopicItem(item, idx) }
+        return data?.items.orEmpty()
+            .mapIndexed { idx, item -> DramaMapper.transformTopicItem(item, idx) }
+            .distinctBy { it.id }
     }
 
     suspend fun fetchTopicDetail(
@@ -190,18 +205,18 @@ class CatalogRepository(
         }
 
         val url = "$base/api/topics/${encodePathSegment(resolvedSlug)}?page=$page&size=$size"
-        val data = runCatching {
+        val data = suspendRunCatching {
             apiClient.getEnvelope(url, TopicDetailPayload.serializer(), ttlMs = CATALOG_TTL_MS)
         }.getOrNull() ?: return null
 
         val topicItem = data.topic ?: return null
-        val dramas = data.videos?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }
+        val dramas = data.videos?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
         val topic = DramaMapper.transformTopicItem(topicItem, 0).copy(dramaIds = dramas.map { it.id })
         val pagination = data.videos?.pagination
         val total = pagination?.total ?: topic.videoCount ?: dramas.size
         val currentPage = pagination?.page ?: page
         val totalPages = pagination?.pages ?: ((total + size - 1) / size)
-        val related = data.related.mapIndexed { idx, rt -> DramaMapper.transformTopicItem(rt, idx) }
+        val related = data.related.mapIndexed { idx, rt -> DramaMapper.transformTopicItem(rt, idx) }.distinctBy { it.id }
         return TopicDetailResult(
             topic = topic,
             dramas = dramas,
@@ -226,17 +241,17 @@ class CatalogRepository(
             RankingType.NEW -> "$base/api/videos?page=$page&size=$size&sort=new"
         }
 
-        val items = runCatching {
+        val items = suspendRunCatching {
             apiClient.getEnvelope(endpoint, VideosListPayload.serializer(), ttlMs = CATALOG_TTL_MS, forceRefresh = forceRefresh)?.items.orEmpty()
         }.getOrDefault(emptyList())
 
         if (items.isNotEmpty()) {
-            return items.take(size).map { DramaMapper.transformVideoItem(it) }
+            return items.take(size).map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
         }
 
         if (type == RankingType.HOT || type == RankingType.RECOMMEND || type == RankingType.POTENTIAL) {
             val fallbackSort = if (type == RankingType.POTENTIAL) "new" else "hot"
-            val fallbackItems = runCatching {
+            val fallbackItems = suspendRunCatching {
                 apiClient.getEnvelope(
                     "$base/api/videos?page=$page&size=$size&sort=$fallbackSort",
                     VideosListPayload.serializer(),
@@ -244,7 +259,7 @@ class CatalogRepository(
                     forceRefresh = forceRefresh
                 )?.items.orEmpty()
             }.getOrDefault(emptyList())
-            return fallbackItems.map { DramaMapper.transformVideoItem(it) }
+            return fallbackItems.map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
         }
         return emptyList()
     }
@@ -259,11 +274,11 @@ class CatalogRepository(
         val slug = DramaMapper.getTagSlug(tag)
         val tagName = DramaMapper.getTagNameBySlug(tag)
         val url = "$base/api/videos/tag/${encodePathSegment(tagName)}?page=$page&size=$size"
-        val jsonResult = runCatching {
+        val jsonResult = suspendRunCatching {
             val data = apiClient.getEnvelope(url, VideosListPayload.serializer(), ttlMs = CATALOG_TTL_MS)
             val items = data?.items.orEmpty()
             if (items.isNotEmpty()) {
-                val dramas = items.map { DramaMapper.transformVideoItem(it) }
+                val dramas = items.map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
                 TagCatalogResult(
                     tagName = tagName,
                     tagSlug = slug,
@@ -274,7 +289,7 @@ class CatalogRepository(
         }.getOrNull()
         if (jsonResult != null) return jsonResult
 
-        val html = runCatching {
+        val html = suspendRunCatching {
             apiClient.getText("$base/tag/${encodePathSegment(slug)}/", ttlMs = CATALOG_TTL_MS)
         }.getOrNull() ?: return null
         return HomeHtmlFallback.parseTagPageFallback(html, tagName, slug)
@@ -282,7 +297,7 @@ class CatalogRepository(
 
     suspend fun fetchOfficialTags(baseUrl: String): List<OfficialTagCategory> {
         val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
-        val remote = runCatching {
+        val remote = suspendRunCatching {
             val data = apiClient.getEnvelope(
                 "$base/api/tags/",
                 TagApiCategoriesPayload.serializer(),
@@ -306,13 +321,13 @@ class CatalogRepository(
                 )
             }.also { DramaMapper.registerOfficialTags(it) }
         }.getOrNull()
-        return if (!remote.isNullOrEmpty()) remote else bundledTagCategories
+        return if (!remote.isNullOrEmpty()) remote else getBundledTagCategories()
     }
 
     suspend fun fetchDramaDetail(baseUrl: String, dramaId: String, forceRefresh: Boolean = false): Drama? {
         val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
         val url = "$base/api/videos/${encodePathSegment(dramaId)}"
-        val data = runCatching {
+        val data = suspendRunCatching {
             apiClient.getEnvelope(url, HuangguoVideoItem.serializer(), ttlMs = DETAIL_TTL_MS, forceRefresh = forceRefresh)
         }.getOrNull() ?: return null
         return DramaMapper.transformVideoItem(data).copy(detailLoaded = true)
@@ -323,22 +338,22 @@ class CatalogRepository(
         if (q.isEmpty()) return emptyList()
         val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
         val encoded = URLEncoder.encode(q, "UTF-8")
-        val data = runCatching {
+        val data = suspendRunCatching {
             apiClient.getEnvelope("$base/api/search?q=$encoded", VideosListPayload.serializer(), ttlMs = 30_000L)
         }.getOrNull()
-        return data?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }
+        return data?.items.orEmpty().map { DramaMapper.transformVideoItem(it) }.distinctBy { it.id }
     }
 
     suspend fun fetchHotSearchKeywords(baseUrl: String): List<String> {
         val base = DramaMapper.normalizeBaseUrl(baseUrl).ifBlank { OfficialCatalogDefaults.DEFAULT_BASE_URL }
-        val remote = runCatching {
+        val remote = suspendRunCatching {
             val data = apiClient.getEnvelope(
                 "$base/api/search/hot",
                 HotSearchPayload.serializer(),
                 ttlMs = 5 * 60_000L,
                 validateEnvelope = false
             )
-            data?.items.orEmpty().map { it.word.trim() }.filter { it.isNotEmpty() }
+            data?.items.orEmpty().map { it.word.trim() }.filter { it.isNotEmpty() }.distinct()
         }.getOrNull()
         return if (!remote.isNullOrEmpty()) remote else OfficialCatalogDefaults.HOT_SEARCH_TERMS
     }
@@ -373,6 +388,8 @@ class CatalogRepository(
                     latencyMs = latencyMs
                 )
             }
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (e: Exception) {
             ApiTestResult(ok = false, message = e.message ?: "接口连接失败，请检查网络或代理")
         }

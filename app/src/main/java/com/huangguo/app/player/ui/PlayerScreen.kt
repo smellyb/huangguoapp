@@ -7,6 +7,7 @@ import android.media.AudioManager
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
@@ -209,6 +210,7 @@ fun PlayerScreen(
     val latestIsLandscape by rememberUpdatedState(isLandscape)
 
     val controller = remember {
+        var ctrlRef: PlayerController? = null
         PlayerController(
             context = context,
             okHttpClient = okHttpClient,
@@ -218,16 +220,70 @@ fun PlayerScreen(
                 latestOnRecordProgress(drama, ep, sec, dur)
             },
             onAutoAdvanceEpisode = {
+                val ctrl = ctrlRef ?: return@PlayerController
                 scope.launch {
-                    val nextPage = pagerState.currentPage + 1
-                    if (nextPage < latestSlots.size) {
-                        pagerState.animateScrollToPage(nextPage)
+                    val curSlots = latestSlots
+                    val prevPage = pagerState.currentPage
+                    val nextPage = prevPage + 1
+                    if (nextPage < curSlots.size) {
+                        val prevSlot = curSlots.getOrNull(prevPage)
+                        val nextSlot = curSlots[nextPage]
+                        val nextAfter = curSlots.getOrNull(nextPage + 1)
+                        val nextEpKey = "${nextSlot.drama.id}:${nextSlot.episode.number}"
+                        val isSameDrama = prevSlot?.drama?.id == nextSlot.drama.id
+                        if (lastStartedKey != nextEpKey) {
+                            lastStartedKey = nextEpKey
+                            scrubbingFraction = null
+                            if (isSameDrama) {
+                                latestOnPositionChanged(nextSlot.drama.id, nextSlot.episode.number)
+                            }
+                            ctrl.startEpisode(
+                                baseUrl = latestApiBaseUrl,
+                                drama = nextSlot.drama,
+                                episodeNumber = nextSlot.episode.number,
+                                initialTimeSeconds = 0.0,
+                                quality = latestPreferredQuality,
+                                speed = latestPreferredSpeed,
+                                fitMode = latestFitMode,
+                                nextPair = nextAfter?.let { it.drama to it.episode.number }
+                            )
+                        }
+                        try {
+                            pagerState.animateScrollToPage(
+                                page = nextPage,
+                                animationSpec = tween(durationMillis = 220)
+                            )
+                            if (!isSameDrama) {
+                                latestOnPositionChanged(nextSlot.drama.id, nextSlot.episode.number)
+                            }
+                        } catch (_: kotlinx.coroutines.CancellationException) {
+                            // User manually grabbed pager mid-transition; reconcile with actual settled page
+                            val actualSlot = latestSlots.getOrNull(pagerState.currentPage)
+                            if (actualSlot != null) {
+                                val actualKey = "${actualSlot.drama.id}:${actualSlot.episode.number}"
+                                if (actualKey != lastStartedKey) {
+                                    lastStartedKey = actualKey
+                                    val afterActual = latestSlots.getOrNull(pagerState.currentPage + 1)
+                                    latestOnPositionChanged(actualSlot.drama.id, actualSlot.episode.number)
+                                    ctrl.startEpisode(
+                                        baseUrl = latestApiBaseUrl,
+                                        drama = actualSlot.drama,
+                                        episodeNumber = actualSlot.episode.number,
+                                        initialTimeSeconds = 0.0,
+                                        quality = latestPreferredQuality,
+                                        speed = latestPreferredSpeed,
+                                        fitMode = latestFitMode,
+                                        nextPair = afterActual?.let { it.drama to it.episode.number }
+                                    )
+                                }
+                            }
+                        }
                     } else {
                         latestOnNotify("已全部播放完毕")
                     }
                 }
             }
-        )
+        ).also { ctrlRef = it }
     }
 
     val playerState by controller.uiState.collectAsStateWithLifecycle()
@@ -393,12 +449,18 @@ fun PlayerScreen(
         // Unified gesture surface sits INSIDE the pager item so middle vertical drags pass unconsumed
         // straight up to VerticalPager while edge brightness/volume, horizontal seek, double-tap & 2x boost
         // work identically in both portrait and landscape.
+        val activePageIndex = remember(slots, lastStartedKey, pagerState.settledPage) {
+            slots.indexOfFirst { "${it.drama.id}:${it.episode.number}" == lastStartedKey }
+                .takeIf { it >= 0 } ?: pagerState.settledPage
+        }
         VerticalPager(
             state = pagerState,
+            beyondViewportPageCount = 1,
             userScrollEnabled = !isLandscape && playerState.error == null,
             modifier = Modifier.fillMaxSize()
         ) { pageIndex ->
-            val isCurrentPage = pageIndex == pagerState.settledPage
+            val isCurrentPage = pageIndex == activePageIndex
+            val isStandbyPage = pageIndex == activePageIndex + 1
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -620,15 +682,18 @@ fun PlayerScreen(
                             }
                     },
                     update = { pv ->
-                        if (isCurrentPage) {
-                            controller.pool.attachPlayerView(
+                        when {
+                            isCurrentPage -> controller.pool.attachPlayerView(
                                 view = pv,
                                 fitMode = fitMode,
                                 videoWidth = playerState.videoWidth,
                                 videoHeight = playerState.videoHeight
                             )
-                        } else {
-                            controller.pool.detachPlayerView(pv)
+                            isStandbyPage -> controller.pool.attachStandbyPlayerView(
+                                view = pv,
+                                fitMode = fitMode
+                            )
+                            else -> controller.pool.detachPlayerView(pv)
                         }
                     },
                     onRelease = { pv ->

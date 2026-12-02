@@ -174,7 +174,7 @@ class PlaybackRepository(
     }
 
     companion object {
-        private const val PLAYBACK_TTL_MS = 90_000L
+        private const val PLAYBACK_TTL_MS = 10 * 60_000L
         private const val MAX_CACHE_ENTRIES = 64
     }
 }

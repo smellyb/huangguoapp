@@ -4,6 +4,7 @@ import com.huangguo.app.data.model.FitMode
 import com.huangguo.app.player.driver.NativePlaybackPhase
 import com.huangguo.app.player.driver.PlaybackFailureInfo
 import com.huangguo.app.player.driver.PlaybackStateReducer
+import com.huangguo.app.player.pool.StandbyMatchPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -116,5 +117,60 @@ class PlayerStateMachineTest {
         assertFalse(reducer.isCurrentSession(sid))
         assertFalse(reducer.state.isPlaying)
         assertNull(reducer.state.streamUrl)
+    }
+
+    @Test
+    fun `8_standby variant key matches regardless of trailing slash or signed url token`() {
+        val k1 = StandbyMatchPolicy.buildVariantKey("https://huangguoai.com/", "auto", "hg_ep_10_2")
+        val k2 = StandbyMatchPolicy.buildVariantKey("https://huangguoai.com", "AUTO", "hg_ep_10_2")
+        val kDiffQuality = StandbyMatchPolicy.buildVariantKey("https://huangguoai.com", "1080p", "hg_ep_10_2")
+        val kDiffLine = StandbyMatchPolicy.buildVariantKey("https://mirror.example.com", "auto", "hg_ep_10_2")
+
+        assertEquals(k1, k2)
+        assertFalse(k1 == kDiffQuality)
+        assertFalse(k1 == kDiffLine)
+    }
+
+    @Test
+    fun `9_standby freshness survives full episode duration and triggers end-of-episode safety prewarm`() {
+        val preparedAt = 10_000L
+        // After a typical 3-minute episode (180s), standby must still be fresh (previous 90s TTL broke auto-advance!)
+        assertTrue(StandbyMatchPolicy.isStandbyFresh(preparedAt, preparedAt + 180_000L))
+        // After 8+ minutes (e.g. long pause), standby is treated as stale so it refreshes before play
+        assertFalse(StandbyMatchPolicy.isStandbyFresh(preparedAt, preparedAt + StandbyMatchPolicy.STANDBY_MAX_AGE_MS))
+        assertFalse(StandbyMatchPolicy.isStandbyFresh(0L, 100_000L))
+
+        // End-of-episode safety prewarm: does not trigger when standby is fresh or >20s remaining
+        assertFalse(
+            StandbyMatchPolicy.shouldTriggerEndPrewarm(
+                currentSec = 105.0, durationSec = 120.0,
+                hasFreshStandby = true, lastAttemptMs = 0L, nowMs = 50_000L
+            )
+        )
+        assertFalse(
+            StandbyMatchPolicy.shouldTriggerEndPrewarm(
+                currentSec = 80.0, durationSec = 120.0,
+                hasFreshStandby = false, lastAttemptMs = 0L, nowMs = 50_000L
+            )
+        )
+        // Triggers when <=20s left and standby is missing/stale, honoring 8s cooldown
+        assertTrue(
+            StandbyMatchPolicy.shouldTriggerEndPrewarm(
+                currentSec = 105.0, durationSec = 120.0,
+                hasFreshStandby = false, lastAttemptMs = 0L, nowMs = 50_000L
+            )
+        )
+        assertFalse(
+            StandbyMatchPolicy.shouldTriggerEndPrewarm(
+                currentSec = 108.0, durationSec = 120.0,
+                hasFreshStandby = false, lastAttemptMs = 50_000L, nowMs = 55_000L
+            )
+        )
+        assertTrue(
+            StandbyMatchPolicy.shouldTriggerEndPrewarm(
+                currentSec = 113.0, durationSec = 120.0,
+                hasFreshStandby = false, lastAttemptMs = 50_000L, nowMs = 58_000L
+            )
+        )
     }
 }

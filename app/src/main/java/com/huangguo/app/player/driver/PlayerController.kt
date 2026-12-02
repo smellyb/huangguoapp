@@ -9,6 +9,8 @@ import com.huangguo.app.data.repository.PlaybackRepository
 import com.huangguo.app.player.pool.Media3Caches
 import com.huangguo.app.player.pool.Media3PoolListener
 import com.huangguo.app.player.pool.Media3PoolManager
+import com.huangguo.app.player.pool.StandbyMatchPolicy
+import com.huangguo.app.player.pool.StandbyPromotionResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -47,6 +49,7 @@ class PlayerController(
     private var loadJob: Job? = null
     private var prewarmJob: Job? = null
     private var prewarmTriggeredForSession: String? = null
+    private var lastPrewarmAttemptMs: Long = 0L
     private var lastSavedSec: Double = -10.0
 
     init {
@@ -80,6 +83,7 @@ class PlayerController(
                 if (kotlin.math.abs(currentSec - lastSavedSec) >= 3.0) {
                     saveCurrentProgress(force = false)
                 }
+                ensureEndOfEpisodePrewarm(currentSec, durationSec)
             }
 
             override fun onVideoSize(sessionId: String, width: Int, height: Int) {
@@ -114,16 +118,18 @@ class PlayerController(
         nextPair: Pair<Drama, Int>?
     ) {
         saveCurrentProgress(force = true)
+        loadJob?.cancel()
         prewarmJob?.cancel()
         activeBaseUrl = baseUrl
         activeDrama = drama
         activeQuality = quality
         nextEpisodePair = nextPair
         prewarmTriggeredForSession = null
+        lastPrewarmAttemptMs = 0L
         lastSavedSec = initialTimeSeconds
 
         val epDuration = drama.episodes.firstOrNull { it.number == episodeNumber }?.durationSeconds ?: 90
-        reducer.startEpisode(
+        val sid = reducer.startEpisode(
             dramaId = drama.id,
             episodeNumber = episodeNumber,
             initialTimeSeconds = initialTimeSeconds,
@@ -131,9 +137,25 @@ class PlayerController(
             playbackRate = speed,
             fitMode = fitMode
         )
+        val cacheKey = Media3Caches.episodeCacheKey(drama.id, episodeNumber)
+        val variantKey = StandbyMatchPolicy.buildVariantKey(baseUrl, quality.key, cacheKey)
+
+        // Synchronous 0ms fast-path: if standby slot already prepared (or is mid-buffering) this
+        // exact episode/quality/line, promote it immediately with ZERO ticket network wait!
+        val promoted = pool.tryPromotePreparedStandby(
+            sessionId = sid,
+            variantKey = variantKey,
+            startSeconds = initialTimeSeconds,
+            autoPlay = true,
+            speed = speed
+        )
         syncState()
         startWatchdog()
-        resolveAndPlayCurrent(forceRefreshToken = false, preserveSeconds = initialTimeSeconds)
+        if (promoted == StandbyPromotionResult.NOT_AVAILABLE) {
+            resolveAndPlayCurrent(forceRefreshToken = false, preserveSeconds = initialTimeSeconds)
+        } else if (promoted == StandbyPromotionResult.PROMOTED_READY) {
+            maybePrewarmNext()
+        }
     }
 
     fun updateSessionConfig(baseUrl: String, quality: QualityPreference, nextPair: Pair<Drama, Int>?) {
@@ -146,9 +168,11 @@ class PlayerController(
         if ((baseChanged || qualityChanged) && activeDrama != null) {
             prewarmJob?.cancel()
             prewarmTriggeredForSession = null
+            lastPrewarmAttemptMs = 0L
             resolveAndPlayCurrent(forceRefreshToken = baseChanged, preserveSeconds = reducer.state.currentTimeSeconds)
         } else if (nextChanged && reducer.state.phase == NativePlaybackPhase.READY) {
             prewarmTriggeredForSession = null
+            lastPrewarmAttemptMs = 0L
             maybePrewarmNext()
         }
     }
@@ -240,37 +264,73 @@ class PlayerController(
             reducer.onStreamResolved(sid, resolvedUrl)
             syncState()
 
+            val cacheKey = Media3Caches.episodeCacheKey(drama.id, epNum)
+            val variantKey = StandbyMatchPolicy.buildVariantKey(base, activeQuality.key, cacheKey)
             pool.playStream(
                 sessionId = sid,
                 streamUrl = resolvedUrl,
-                cacheKey = Media3Caches.episodeCacheKey(drama.id, epNum),
+                cacheKey = cacheKey,
                 headers = ticket.toHeaders(),
                 startSeconds = preserveSeconds,
                 autoPlay = true,
                 speed = reducer.state.playbackRate,
-                forceReload = forceRefreshToken
+                forceReload = forceRefreshToken,
+                variantKey = variantKey
             )
         }
     }
 
-    private fun maybePrewarmNext() {
-        val sid = reducer.state.sessionId
-        if (sid.isEmpty() || prewarmTriggeredForSession == sid) return
+    private fun ensureEndOfEpisodePrewarm(currentSec: Double, durationSec: Double) {
         val next = nextEpisodePair ?: return
-        prewarmTriggeredForSession = sid
+        val nextCacheKey = Media3Caches.episodeCacheKey(next.first.id, next.second)
+        val nextVariantKey = StandbyMatchPolicy.buildVariantKey(activeBaseUrl, activeQuality.key, nextCacheKey)
+        val nowMs = System.currentTimeMillis()
+        val hasFresh = pool.hasFreshStandby(nextVariantKey, nowMs)
+        if (StandbyMatchPolicy.shouldTriggerEndPrewarm(currentSec, durationSec, hasFresh, lastPrewarmAttemptMs, nowMs)) {
+            maybePrewarmNext(forceRetry = true)
+        }
+    }
 
+    private fun maybePrewarmNext(forceRetry: Boolean = false) {
+        val sid = reducer.state.sessionId
+        if (sid.isEmpty()) return
+        val next = nextEpisodePair ?: return
         val base = activeBaseUrl
         val quality = activeQuality
+        val nextCacheKey = Media3Caches.episodeCacheKey(next.first.id, next.second)
+        val nextVariantKey = StandbyMatchPolicy.buildVariantKey(base, quality.key, nextCacheKey)
+
+        if (pool.hasFreshStandby(nextVariantKey)) {
+            prewarmTriggeredForSession = sid
+            return
+        }
+        if (!forceRetry && prewarmTriggeredForSession == sid) return
+
+        prewarmTriggeredForSession = sid
+        lastPrewarmAttemptMs = System.currentTimeMillis()
+
         prewarmJob?.cancel()
         prewarmJob = scope.launch {
             val ticket = suspendRunCatching {
-                playbackRepository.fetchEpisodePlayback(base, next.first.id, next.second, forceRefresh = false)
-            }.getOrNull() ?: return@launch
+                playbackRepository.fetchEpisodePlayback(
+                    baseUrl = base,
+                    dramaId = next.first.id,
+                    episodeNumber = next.second,
+                    forceRefresh = forceRetry
+                )
+            }.getOrNull()
+            if (ticket == null) {
+                if (prewarmTriggeredForSession == sid) {
+                    prewarmTriggeredForSession = null
+                }
+                return@launch
+            }
             if (!reducer.isCurrentSession(sid)) return@launch
             val url = ticket.resolveUrlForQuality(quality)
             pool.prepareNextStandby(
+                variantKey = nextVariantKey,
                 streamUrl = url,
-                cacheKey = Media3Caches.episodeCacheKey(next.first.id, next.second),
+                cacheKey = nextCacheKey,
                 headers = ticket.toHeaders()
             )
         }
